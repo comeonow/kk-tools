@@ -2,6 +2,7 @@ package com.kwok.trialapp;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -15,19 +16,45 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.hardware.camera2.CameraAccessException;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.net.ConnectivityManager;
+import android.net.DhcpInfo;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.net.RouteInfo;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.BatteryManager;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
 import android.util.TypedValue;
+import android.view.Surface;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.File;
 import java.lang.reflect.Method;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -41,6 +68,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class MainActivity extends Activity {
 
     private static final int REQ_BLUETOOTH = 1001;
+    private static final int REQ_LOCATION = 1002;
 
     // Hidden BluetoothDevice battery broadcast (no public constant).
     private static final String ACTION_BATTERY_LEVEL_CHANGED =
@@ -95,8 +123,136 @@ public class MainActivity extends Activity {
     private static final int SCREEN_HOME = 0;
     private static final int SCREEN_BLUETOOTH = 1;
     private static final int SCREEN_PHONE_BATTERY = 2;
+    private static final int SCREEN_WIFI = 3;
+    private static final int SCREEN_STORAGE = 4;
+    private static final int SCREEN_LEVEL = 5;
+    private static final int SCREEN_FLASHLIGHT = 6;
     private static final String STATE_SCREEN = "currentScreen";
     private int currentScreen = SCREEN_HOME;
+
+    // Wi-Fi tool
+    private View wifiLayout;
+    private TextView wifiStatus;
+    private LinearLayout wifiRows;
+    private Button wifiLocationButton;
+    private ConnectivityManager.NetworkCallback wifiCallback;
+
+    // Storage + RAM tool
+    private View storageLayout;
+    private LinearLayout storageRows;
+    private final Runnable storageRefreshRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (currentScreen == SCREEN_STORAGE) {
+                renderStorage();
+                mainHandler.postDelayed(this, 3000);
+            }
+        }
+    };
+
+    // Level + compass tool
+    private View levelLayout;
+    private TextView levelText;
+    private TextView compassText;
+    private LevelView levelView;
+    private CompassView compassView;
+    private SensorManager sensorManager;
+    private Sensor accelerometerSensor;
+    private Sensor rotationVectorSensor;
+    private Sensor magneticSensor;
+    private boolean sensorsRegistered = false;
+    // Low-pass filtered accelerometer values (m/s^2).
+    private final float[] gravity = new float[3];
+    private boolean gravityReady = false;
+    private final float[] magneticValues = new float[3];
+    private boolean magneticReady = false;
+    private float compassAzimuth = -1f; // degrees 0-360, -1 = no reading yet
+    private final SensorEventListener sensorListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (event.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
+                float alpha = gravityReady ? 0.15f : 1f;
+                for (int i = 0; i < 3; i++) {
+                    gravity[i] += alpha * (event.values[i] - gravity[i]);
+                }
+                gravityReady = true;
+                renderLevel();
+                if (rotationVectorSensor == null) {
+                    updateCompassFromAccelMagnetic();
+                }
+            } else if (event.sensor.getType() == Sensor.TYPE_ROTATION_VECTOR) {
+                float[] matrix = new float[9];
+                SensorManager.getRotationMatrixFromVector(matrix, event.values);
+                updateCompassFromMatrix(matrix);
+            } else if (event.sensor.getType() == Sensor.TYPE_MAGNETIC_FIELD) {
+                System.arraycopy(event.values, 0, magneticValues, 0, 3);
+                magneticReady = true;
+                if (rotationVectorSensor == null) {
+                    updateCompassFromAccelMagnetic();
+                }
+            }
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
+
+    // Flashlight tool
+    private View flashlightLayout;
+    private TextView flashlightStatus;
+    private Button flashlightToggleButton;
+    private Button flashlightSosButton;
+    private CameraManager cameraManager;
+    private String torchCameraId;
+    private boolean torchOn = false;
+    private boolean torchUnavailable = false;
+    private boolean torchCallbackRegistered = false;
+    private boolean sosRunning = false;
+    private int sosStep = 0;
+    // SOS timing: on/off durations in ms, … --- … then a pause, repeat.
+    private static final long[] SOS_PATTERN = {
+            200, 200, 200, 200, 200, 600,   // S: dot dot dot
+            600, 200, 600, 200, 600, 600,   // O: dash dash dash
+            200, 200, 200, 200, 200, 1400   // S, then pause before repeat
+    };
+    private final Runnable sosRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!sosRunning) {
+                return;
+            }
+            boolean turnOn = sosStep % 2 == 0;
+            setTorch(turnOn, false);
+            long delay = SOS_PATTERN[sosStep];
+            sosStep = (sosStep + 1) % SOS_PATTERN.length;
+            mainHandler.postDelayed(this, delay);
+        }
+    };
+    private final CameraManager.TorchCallback torchCallback =
+            new CameraManager.TorchCallback() {
+                @Override
+                public void onTorchModeUnavailable(String cameraId) {
+                    if (cameraId.equals(torchCameraId)) {
+                        torchUnavailable = true;
+                        torchOn = false;
+                        if (currentScreen == SCREEN_FLASHLIGHT) {
+                            renderFlashlight();
+                        }
+                    }
+                }
+
+                @Override
+                public void onTorchModeChanged(String cameraId, boolean enabled) {
+                    if (cameraId.equals(torchCameraId)) {
+                        torchUnavailable = false;
+                        torchOn = enabled;
+                        if (currentScreen == SCREEN_FLASHLIGHT) {
+                            renderFlashlight();
+                        }
+                    }
+                }
+            };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -106,10 +262,71 @@ public class MainActivity extends Activity {
         homeLayout = findViewById(R.id.homeLayout);
         bluetoothLayout = findViewById(R.id.bluetoothLayout);
         phoneBatteryLayout = findViewById(R.id.phoneBatteryLayout);
+        wifiLayout = findViewById(R.id.wifiLayout);
+        storageLayout = findViewById(R.id.storageLayout);
+        levelLayout = findViewById(R.id.levelLayout);
+        flashlightLayout = findViewById(R.id.flashlightLayout);
         findViewById(R.id.bluetoothToolCard).setOnClickListener(v -> showBluetoothTool());
         findViewById(R.id.phoneBatteryToolCard).setOnClickListener(v -> showPhoneBatteryTool());
+        findViewById(R.id.wifiToolCard).setOnClickListener(v -> showWifiTool());
+        findViewById(R.id.storageToolCard).setOnClickListener(v -> showStorageTool());
+        findViewById(R.id.levelToolCard).setOnClickListener(v -> showLevelTool());
+        findViewById(R.id.flashlightToolCard).setOnClickListener(v -> showFlashlightTool());
         findViewById(R.id.backButton).setOnClickListener(v -> showHome());
         findViewById(R.id.phoneBatteryBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.wifiBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.storageBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.levelBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.flashlightBackButton).setOnClickListener(v -> showHome());
+
+        wifiStatus = findViewById(R.id.wifiStatus);
+        wifiRows = findViewById(R.id.wifiRows);
+        wifiLocationButton = findViewById(R.id.wifiLocationButton);
+        wifiLocationButton.setOnClickListener(v -> requestPermissions(
+                new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, REQ_LOCATION));
+        findViewById(R.id.wifiRefreshButton).setOnClickListener(v -> renderWifi());
+
+        storageRows = findViewById(R.id.storageRows);
+        findViewById(R.id.storageRefreshButton).setOnClickListener(v -> renderStorage());
+
+        levelText = findViewById(R.id.levelText);
+        compassText = findViewById(R.id.compassText);
+        levelView = new LevelView(this);
+        compassView = new CompassView(this);
+        int dialSize = dp(240);
+        LinearLayout.LayoutParams dialParams =
+                new LinearLayout.LayoutParams(dialSize, dialSize);
+        ((LinearLayout) findViewById(R.id.levelViewContainer))
+                .addView(levelView, dialParams);
+        ((LinearLayout) findViewById(R.id.compassViewContainer))
+                .addView(compassView, dialParams);
+        sensorManager = getSystemService(SensorManager.class);
+        if (sensorManager != null) {
+            accelerometerSensor =
+                    sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+            rotationVectorSensor =
+                    sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+            magneticSensor =
+                    sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD);
+        }
+
+        flashlightStatus = findViewById(R.id.flashlightStatus);
+        flashlightToggleButton = findViewById(R.id.flashlightToggleButton);
+        flashlightSosButton = findViewById(R.id.flashlightSosButton);
+        cameraManager = getSystemService(CameraManager.class);
+        torchCameraId = findTorchCameraId();
+        flashlightToggleButton.setOnClickListener(v -> {
+            stopSos();
+            setTorch(!torchOn, true);
+        });
+        flashlightSosButton.setOnClickListener(v -> {
+            if (sosRunning) {
+                stopSos();
+                setTorch(false, true);
+            } else {
+                startSos();
+            }
+        });
 
         phoneBatteryPercent = findViewById(R.id.phoneBatteryPercent);
         phoneBatteryStatus = findViewById(R.id.phoneBatteryStatus);
@@ -131,12 +348,28 @@ public class MainActivity extends Activity {
         // Restore the screen the user was on before recreation.
         if (savedInstanceState != null) {
             int restored = savedInstanceState.getInt(STATE_SCREEN, SCREEN_HOME);
-            if (restored == SCREEN_BLUETOOTH) {
-                showBluetoothTool();
-            } else if (restored == SCREEN_PHONE_BATTERY) {
-                showPhoneBatteryTool();
-            } else {
-                showHome();
+            switch (restored) {
+                case SCREEN_BLUETOOTH:
+                    showBluetoothTool();
+                    break;
+                case SCREEN_PHONE_BATTERY:
+                    showPhoneBatteryTool();
+                    break;
+                case SCREEN_WIFI:
+                    showWifiTool();
+                    break;
+                case SCREEN_STORAGE:
+                    showStorageTool();
+                    break;
+                case SCREEN_LEVEL:
+                    showLevelTool();
+                    break;
+                case SCREEN_FLASHLIGHT:
+                    showFlashlightTool();
+                    break;
+                default:
+                    showHome();
+                    break;
             }
         }
     }
@@ -147,17 +380,38 @@ public class MainActivity extends Activity {
         outState.putInt(STATE_SCREEN, currentScreen);
     }
 
-    private void showHome() {
-        currentScreen = SCREEN_HOME;
+    /**
+     * Hide every screen and stop per-tool live updates (Wi-Fi callback,
+     * storage auto-refresh, sensors, torch). Called before showing any
+     * screen, so leaving a tool always releases what it was holding.
+     */
+    private void hideAllScreens() {
+        unregisterWifiCallback();
+        mainHandler.removeCallbacks(storageRefreshRunnable);
+        unregisterSensors();
+        stopSos();
+        if (torchOn) {
+            setTorch(false, false);
+        }
+        unregisterTorchCallback();
+        homeLayout.setVisibility(View.GONE);
         bluetoothLayout.setVisibility(View.GONE);
         phoneBatteryLayout.setVisibility(View.GONE);
+        wifiLayout.setVisibility(View.GONE);
+        storageLayout.setVisibility(View.GONE);
+        levelLayout.setVisibility(View.GONE);
+        flashlightLayout.setVisibility(View.GONE);
+    }
+
+    private void showHome() {
+        currentScreen = SCREEN_HOME;
+        hideAllScreens();
         homeLayout.setVisibility(View.VISIBLE);
     }
 
     private void showBluetoothTool() {
         currentScreen = SCREEN_BLUETOOTH;
-        homeLayout.setVisibility(View.GONE);
-        phoneBatteryLayout.setVisibility(View.GONE);
+        hideAllScreens();
         bluetoothLayout.setVisibility(View.VISIBLE);
         resetBleBatteryAttempts();
         refreshBluetooth(true);
@@ -165,16 +419,48 @@ public class MainActivity extends Activity {
 
     private void showPhoneBatteryTool() {
         currentScreen = SCREEN_PHONE_BATTERY;
-        homeLayout.setVisibility(View.GONE);
-        bluetoothLayout.setVisibility(View.GONE);
+        hideAllScreens();
         phoneBatteryLayout.setVisibility(View.VISIBLE);
         refreshPhoneBattery();
     }
 
+    private void showWifiTool() {
+        currentScreen = SCREEN_WIFI;
+        hideAllScreens();
+        wifiLayout.setVisibility(View.VISIBLE);
+        registerWifiCallback();
+        renderWifi();
+    }
+
+    private void showStorageTool() {
+        currentScreen = SCREEN_STORAGE;
+        hideAllScreens();
+        storageLayout.setVisibility(View.VISIBLE);
+        renderStorage();
+        mainHandler.removeCallbacks(storageRefreshRunnable);
+        mainHandler.postDelayed(storageRefreshRunnable, 3000);
+    }
+
+    private void showLevelTool() {
+        currentScreen = SCREEN_LEVEL;
+        hideAllScreens();
+        levelLayout.setVisibility(View.VISIBLE);
+        registerSensors();
+        renderLevel();
+        renderCompass();
+    }
+
+    private void showFlashlightTool() {
+        currentScreen = SCREEN_FLASHLIGHT;
+        hideAllScreens();
+        flashlightLayout.setVisibility(View.VISIBLE);
+        registerTorchCallback();
+        renderFlashlight();
+    }
+
     @Override
     public void onBackPressed() {
-        if (bluetoothLayout.getVisibility() == View.VISIBLE
-                || phoneBatteryLayout.getVisibility() == View.VISIBLE) {
+        if (currentScreen != SCREEN_HOME) {
             showHome();
         } else {
             super.onBackPressed();
@@ -194,6 +480,34 @@ public class MainActivity extends Activity {
         if (phoneBatteryLayout.getVisibility() == View.VISIBLE) {
             refreshPhoneBattery();
         }
+        if (currentScreen == SCREEN_WIFI) {
+            registerWifiCallback();
+            renderWifi();
+        } else if (currentScreen == SCREEN_STORAGE) {
+            renderStorage();
+            mainHandler.removeCallbacks(storageRefreshRunnable);
+            mainHandler.postDelayed(storageRefreshRunnable, 3000);
+        } else if (currentScreen == SCREEN_LEVEL) {
+            registerSensors();
+        } else if (currentScreen == SCREEN_FLASHLIGHT) {
+            registerTorchCallback();
+            renderFlashlight();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        // Backgrounded: release live updates and never leave the torch
+        // burning (or SOS blinking) while the user is not looking.
+        unregisterWifiCallback();
+        mainHandler.removeCallbacks(storageRefreshRunnable);
+        unregisterSensors();
+        stopSos();
+        if (torchOn) {
+            setTorch(false, false);
+        }
+        unregisterTorchCallback();
+        super.onPause();
     }
 
     @Override
@@ -219,6 +533,14 @@ public class MainActivity extends Activity {
             } catch (IllegalArgumentException ignored) {
             }
         }
+        unregisterWifiCallback();
+        mainHandler.removeCallbacks(storageRefreshRunnable);
+        unregisterSensors();
+        stopSos();
+        if (torchOn) {
+            setTorch(false, false);
+        }
+        unregisterTorchCallback();
         super.onDestroy();
     }
 
@@ -398,6 +720,12 @@ public class MainActivity extends Activity {
             } else {
                 bluetoothStatus.setText("未俾藍牙權限，列唔到設備。撳「重新整理」再俾權限。");
                 bluetoothList.removeAllViews();
+            }
+        } else if (requestCode == REQ_LOCATION) {
+            // Granted or not, re-render: with permission the SSID shows,
+            // without it the explanation row and button stay.
+            if (currentScreen == SCREEN_WIFI) {
+                renderWifi();
             }
         }
     }
@@ -753,6 +1081,794 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    // ---------- Shared row style (same look as phone battery rows) ----------
+
+    private void addInfoRow(LinearLayout parent, String label, String value) {
+        TextView row = new TextView(this);
+        row.setText(label + "：" + value);
+        row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        row.setTextColor(getColor(R.color.md_on_surface));
+        row.setBackgroundResource(R.drawable.bg_device);
+        int pad = dp(14);
+        row.setPadding(pad, pad, pad, pad);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(8);
+        row.setLayoutParams(params);
+        parent.addView(row);
+    }
+
+    // ---------- Wi-Fi ----------
+
+    private boolean hasLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void registerWifiCallback() {
+        if (wifiCallback != null) {
+            return;
+        }
+        ConnectivityManager connectivity =
+                getSystemService(ConnectivityManager.class);
+        if (connectivity == null) {
+            return;
+        }
+        wifiCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                mainHandler.post(() -> {
+                    if (currentScreen == SCREEN_WIFI) {
+                        renderWifi();
+                    }
+                });
+            }
+
+            @Override
+            public void onLost(Network network) {
+                mainHandler.post(() -> {
+                    if (currentScreen == SCREEN_WIFI) {
+                        renderWifi();
+                    }
+                });
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network,
+                                              NetworkCapabilities capabilities) {
+                mainHandler.post(() -> {
+                    if (currentScreen == SCREEN_WIFI) {
+                        renderWifi();
+                    }
+                });
+            }
+        };
+        try {
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build();
+            connectivity.registerNetworkCallback(request, wifiCallback);
+        } catch (Exception ignored) {
+            wifiCallback = null;
+        }
+    }
+
+    private void unregisterWifiCallback() {
+        if (wifiCallback == null) {
+            return;
+        }
+        ConnectivityManager connectivity =
+                getSystemService(ConnectivityManager.class);
+        if (connectivity != null) {
+            try {
+                connectivity.unregisterNetworkCallback(wifiCallback);
+            } catch (Exception ignored) {
+            }
+        }
+        wifiCallback = null;
+    }
+
+    private void renderWifi() {
+        wifiRows.removeAllViews();
+        wifiLocationButton.setVisibility(View.GONE);
+
+        WifiManager wifiManager = (WifiManager) getApplicationContext()
+                .getSystemService(Context.WIFI_SERVICE);
+        ConnectivityManager connectivity =
+                getSystemService(ConnectivityManager.class);
+        if (wifiManager == null || connectivity == null) {
+            wifiStatus.setText("讀唔到 Wi-Fi 資料");
+            return;
+        }
+        if (!wifiManager.isWifiEnabled()) {
+            wifiStatus.setText("Wi-Fi 未開");
+            addInfoRow(wifiRows, "狀態", "開咗 Wi-Fi 先再重新整理");
+            return;
+        }
+
+        // Find the Wi-Fi network itself, not just the active network:
+        // with a VPN running (e.g. full-tunnel OpenVPN) the active
+        // network is the VPN, and its LinkProperties would show the
+        // tunnel's IP/gateway/DNS instead of the Wi-Fi LAN's.
+        Network active = connectivity.getActiveNetwork();
+        Network wifiNetwork = null;
+        NetworkCapabilities capabilities = null;
+        boolean vpnActive = false;
+        for (Network network : connectivity.getAllNetworks()) {
+            NetworkCapabilities caps =
+                    connectivity.getNetworkCapabilities(network);
+            if (caps == null) {
+                continue;
+            }
+            if (network.equals(active)
+                    && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                vpnActive = true;
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                // Prefer the active network if it is plain Wi-Fi.
+                if (wifiNetwork == null || network.equals(active)) {
+                    wifiNetwork = network;
+                    capabilities = caps;
+                }
+            }
+        }
+        if (wifiNetwork == null) {
+            wifiStatus.setText("未連接 Wi-Fi 網絡");
+            addInfoRow(wifiRows, "狀態", "而家唔係用緊 Wi-Fi 上網");
+            return;
+        }
+
+        WifiInfo info = null;
+        if (Build.VERSION.SDK_INT >= 31
+                && capabilities.getTransportInfo() instanceof WifiInfo) {
+            info = (WifiInfo) capabilities.getTransportInfo();
+        }
+        if (info == null) {
+            // Deprecated on API 31+ but still the only route on older
+            // Android, and a fallback if transport info is absent.
+            info = wifiManager.getConnectionInfo();
+        }
+
+        wifiStatus.setText("已連接 Wi-Fi");
+        if (vpnActive) {
+            addInfoRow(wifiRows, "VPN", "使用中（以下係 Wi-Fi 本身嘅資料）");
+        }
+
+        String ssid = info != null ? cleanSsid(info.getSSID()) : null;
+        if (ssid != null) {
+            addInfoRow(wifiRows, "網絡名稱", ssid);
+        } else if (!hasLocationPermission()) {
+            // Android hides the SSID unless the app holds location
+            // permission; only ask when the user taps the button.
+            addInfoRow(wifiRows, "網絡名稱", "需要定位權限先睇到（Android 規定）");
+            wifiLocationButton.setVisibility(View.VISIBLE);
+        } else {
+            addInfoRow(wifiRows, "網絡名稱", "讀唔到（可能要開定位服務）");
+        }
+
+        if (info != null) {
+            String bssid = info.getBSSID();
+            if (bssid != null && !"02:00:00:00:00:00".equals(bssid)) {
+                addInfoRow(wifiRows, "存取點 MAC", bssid);
+            }
+            int rssi = info.getRssi();
+            if (rssi != -127 && rssi != 0) {
+                int level = WifiManager.calculateSignalLevel(rssi, 5);
+                addInfoRow(wifiRows, "訊號強度",
+                        rssi + " dBm（" + signalLevelText(level) + "）");
+            }
+            int linkSpeed = info.getLinkSpeed();
+            if (linkSpeed > 0) {
+                addInfoRow(wifiRows, "連接速度", linkSpeed + " Mbps");
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                String standard = wifiStandardText(info.getWifiStandard());
+                if (standard != null) {
+                    addInfoRow(wifiRows, "Wi-Fi 制式", standard);
+                }
+            }
+            int frequency = info.getFrequency();
+            if (frequency > 0) {
+                addInfoRow(wifiRows, "頻段", frequencyText(frequency));
+            }
+        }
+
+        LinkProperties link = connectivity.getLinkProperties(wifiNetwork);
+        boolean shownIp = false;
+        if (link != null) {
+            for (LinkAddress address : link.getLinkAddresses()) {
+                InetAddress inet = address.getAddress();
+                if (inet instanceof Inet4Address) {
+                    addInfoRow(wifiRows, "IP 地址", inet.getHostAddress());
+                    shownIp = true;
+                }
+            }
+            for (RouteInfo route : link.getRoutes()) {
+                InetAddress gateway = route.getGateway();
+                if (route.isDefaultRoute() && gateway instanceof Inet4Address) {
+                    addInfoRow(wifiRows, "閘道", gateway.getHostAddress());
+                    break;
+                }
+            }
+            StringBuilder dns = new StringBuilder();
+            for (InetAddress server : link.getDnsServers()) {
+                if (dns.length() > 0) {
+                    dns.append("、");
+                }
+                dns.append(server.getHostAddress());
+            }
+            if (dns.length() > 0) {
+                addInfoRow(wifiRows, "DNS", dns.toString());
+            }
+        }
+        if (!shownIp) {
+            DhcpInfo dhcp = wifiManager.getDhcpInfo();
+            if (dhcp != null && dhcp.ipAddress != 0) {
+                addInfoRow(wifiRows, "IP 地址", formatIpv4(dhcp.ipAddress));
+            }
+        }
+    }
+
+    /** SSID comes back quoted, or as &lt;unknown ssid&gt; when redacted. */
+    private String cleanSsid(String ssid) {
+        if (ssid == null) {
+            return null;
+        }
+        String cleaned = ssid.trim();
+        if (cleaned.length() >= 2 && cleaned.startsWith("\"")
+                && cleaned.endsWith("\"")) {
+            cleaned = cleaned.substring(1, cleaned.length() - 1);
+        }
+        if (cleaned.isEmpty() || "<unknown ssid>".equals(cleaned)) {
+            return null;
+        }
+        return cleaned;
+    }
+
+    private String signalLevelText(int level) {
+        switch (level) {
+            case 4:
+                return "極強";
+            case 3:
+                return "強";
+            case 2:
+                return "中";
+            case 1:
+                return "弱";
+            default:
+                return "極弱";
+        }
+    }
+
+    private String wifiStandardText(int standard) {
+        switch (standard) {
+            case 4: // WIFI_STANDARD_11N
+                return "Wi-Fi 4 (802.11n)";
+            case 5: // WIFI_STANDARD_11AC
+                return "Wi-Fi 5 (802.11ac)";
+            case 6: // WIFI_STANDARD_11AX
+                return "Wi-Fi 6 (802.11ax)";
+            case 7: // WIFI_STANDARD_11AD
+                return "WiGig (802.11ad)";
+            case 8: // WIFI_STANDARD_11BE
+                return "Wi-Fi 7 (802.11be)";
+            default:
+                return null;
+        }
+    }
+
+    private String frequencyText(int frequencyMhz) {
+        String band;
+        int channel = -1;
+        if (frequencyMhz < 2500) {
+            band = "2.4 GHz";
+            channel = frequencyMhz == 2484 ? 14 : (frequencyMhz - 2407) / 5;
+        } else if (frequencyMhz < 5925) {
+            band = "5 GHz";
+            channel = (frequencyMhz - 5000) / 5;
+        } else {
+            band = "6 GHz";
+            channel = (frequencyMhz - 5950) / 5;
+        }
+        String text = band + "（" + frequencyMhz + " MHz";
+        if (channel > 0) {
+            text += "，頻道 " + channel;
+        }
+        return text + "）";
+    }
+
+    private String formatIpv4(int ip) {
+        return (ip & 0xFF) + "." + ((ip >> 8) & 0xFF) + "."
+                + ((ip >> 16) & 0xFF) + "." + ((ip >> 24) & 0xFF);
+    }
+
+    // ---------- Storage + RAM ----------
+
+    private void renderStorage() {
+        storageRows.removeAllViews();
+
+        StatFs stat = new StatFs(Environment.getDataDirectory().getPath());
+        long total = stat.getTotalBytes();
+        long free = stat.getAvailableBytes();
+        long used = total - free;
+        addUsageBar(storageRows, "內置儲存", used, total);
+        addInfoRow(storageRows, "儲存總量", formatBytes(total));
+        addInfoRow(storageRows, "已用", formatBytes(used)
+                + "（" + percentText(used, total) + "）");
+        addInfoRow(storageRows, "可用", formatBytes(free));
+        long cache = directorySize(getCacheDir())
+                + directorySize(getExternalCacheDir());
+        addInfoRow(storageRows, "本 App 快取", formatBytes(cache));
+
+        ActivityManager activityManager = getSystemService(ActivityManager.class);
+        if (activityManager != null) {
+            ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+            activityManager.getMemoryInfo(memory);
+            long ramUsed = memory.totalMem - memory.availMem;
+            addUsageBar(storageRows, "RAM", ramUsed, memory.totalMem);
+            addInfoRow(storageRows, "RAM 總量", formatBytes(memory.totalMem));
+            addInfoRow(storageRows, "RAM 已用", formatBytes(ramUsed)
+                    + "（" + percentText(ramUsed, memory.totalMem) + "）");
+            addInfoRow(storageRows, "RAM 可用", formatBytes(memory.availMem));
+            if (memory.lowMemory) {
+                addInfoRow(storageRows, "記憶體狀態", "系統記憶體緊張");
+            }
+        }
+    }
+
+    /** Label plus a two-part bar: primary = used, outline = free. */
+    private void addUsageBar(LinearLayout parent, String label,
+                             long used, long total) {
+        TextView title = new TextView(this);
+        title.setText(label + "用量 " + percentText(used, total));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        title.setTextColor(getColor(R.color.md_on_surface));
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        titleParams.topMargin = dp(8);
+        title.setLayoutParams(titleParams);
+        parent.addView(title);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(14));
+        barParams.topMargin = dp(6);
+        bar.setLayoutParams(barParams);
+
+        float usedFraction = total > 0 ? (float) used / total : 0f;
+        View usedPart = new View(this);
+        usedPart.setBackgroundColor(getColor(R.color.md_primary));
+        usedPart.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, usedFraction));
+        View freePart = new View(this);
+        freePart.setBackgroundColor(getColor(R.color.md_outline_variant));
+        freePart.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f - usedFraction));
+        bar.addView(usedPart);
+        bar.addView(freePart);
+        parent.addView(bar);
+    }
+
+    private String percentText(long part, long total) {
+        if (total <= 0) {
+            return "未知";
+        }
+        return Math.round(part * 100f / total) + "%";
+    }
+
+    private String formatBytes(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        double value = bytes;
+        String[] units = {"KB", "MB", "GB", "TB"};
+        int unit = -1;
+        while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024;
+            unit++;
+        }
+        return String.format(Locale.getDefault(), "%.1f %s", value, units[unit]);
+    }
+
+    private long directorySize(File dir) {
+        if (dir == null || !dir.exists()) {
+            return 0;
+        }
+        long size = 0;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File file : files) {
+                size += file.isDirectory() ? directorySize(file) : file.length();
+            }
+        }
+        return size;
+    }
+
+    // ---------- Level + compass ----------
+
+    private void registerSensors() {
+        if (sensorManager == null || sensorsRegistered) {
+            return;
+        }
+        boolean any = false;
+        if (accelerometerSensor != null) {
+            any |= sensorManager.registerListener(sensorListener,
+                    accelerometerSensor, SensorManager.SENSOR_DELAY_UI);
+        }
+        if (rotationVectorSensor != null) {
+            any |= sensorManager.registerListener(sensorListener,
+                    rotationVectorSensor, SensorManager.SENSOR_DELAY_UI);
+        } else if (magneticSensor != null) {
+            any |= sensorManager.registerListener(sensorListener,
+                    magneticSensor, SensorManager.SENSOR_DELAY_UI);
+        }
+        sensorsRegistered = any;
+    }
+
+    private void unregisterSensors() {
+        if (sensorManager != null && sensorsRegistered) {
+            sensorManager.unregisterListener(sensorListener);
+        }
+        sensorsRegistered = false;
+    }
+
+    private void renderLevel() {
+        if (accelerometerSensor == null) {
+            levelText.setText("呢部機冇加速度感應器，用唔到水平儀。");
+            return;
+        }
+        if (!gravityReady) {
+            levelText.setText("載入緊…");
+            return;
+        }
+        // Accelerometer axes follow the device's natural (portrait)
+        // orientation, not the screen: remap into screen axes when
+        // rotated, or the bubble and the 左右/前後 readings point the
+        // wrong way in landscape. Same remap as the compass below.
+        float screenX;
+        float screenY;
+        int rotation = getWindowManager().getDefaultDisplay().getRotation();
+        switch (rotation) {
+            case Surface.ROTATION_90:
+                screenX = gravity[1];
+                screenY = -gravity[0];
+                break;
+            case Surface.ROTATION_180:
+                screenX = -gravity[0];
+                screenY = -gravity[1];
+                break;
+            case Surface.ROTATION_270:
+                screenX = -gravity[1];
+                screenY = gravity[0];
+                break;
+            default:
+                screenX = gravity[0];
+                screenY = gravity[1];
+                break;
+        }
+        levelView.setTilt(screenX, screenY);
+        double rollDeg = Math.toDegrees(Math.atan2(screenX, gravity[2]));
+        double pitchDeg = Math.toDegrees(Math.atan2(screenY, gravity[2]));
+        boolean level = Math.abs(screenX) < 0.35f
+                && Math.abs(screenY) < 0.35f;
+        levelText.setText(String.format(Locale.getDefault(),
+                "左右傾斜 %.1f° ・ 前後傾斜 %.1f°%s",
+                rollDeg, pitchDeg, level ? " ・ 已水平" : ""));
+    }
+
+    private void updateCompassFromAccelMagnetic() {
+        if (!gravityReady || !magneticReady) {
+            return;
+        }
+        float[] matrix = new float[9];
+        if (SensorManager.getRotationMatrix(matrix, null, gravity, magneticValues)) {
+            updateCompassFromMatrix(matrix);
+        }
+    }
+
+    private void updateCompassFromMatrix(float[] matrix) {
+        // getOrientation assumes the natural (portrait) orientation;
+        // remap when the display is rotated so the heading stays true.
+        int rotation = getWindowManager().getDefaultDisplay().getRotation();
+        float[] remapped = new float[9];
+        boolean ok;
+        switch (rotation) {
+            case Surface.ROTATION_90:
+                ok = SensorManager.remapCoordinateSystem(matrix,
+                        SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, remapped);
+                break;
+            case Surface.ROTATION_180:
+                ok = SensorManager.remapCoordinateSystem(matrix,
+                        SensorManager.AXIS_MINUS_X, SensorManager.AXIS_MINUS_Y,
+                        remapped);
+                break;
+            case Surface.ROTATION_270:
+                ok = SensorManager.remapCoordinateSystem(matrix,
+                        SensorManager.AXIS_MINUS_Y, SensorManager.AXIS_X, remapped);
+                break;
+            default:
+                remapped = matrix;
+                ok = true;
+                break;
+        }
+        if (!ok) {
+            return;
+        }
+        float[] orientation = new float[3];
+        SensorManager.getOrientation(remapped, orientation);
+        float azimuth = (float) Math.toDegrees(orientation[0]);
+        azimuth = (azimuth + 360f) % 360f;
+        if (compassAzimuth < 0) {
+            compassAzimuth = azimuth;
+        } else {
+            // Circular low-pass so the dial does not jitter or spin
+            // the long way round across north.
+            float delta = ((azimuth - compassAzimuth + 540f) % 360f) - 180f;
+            compassAzimuth = (compassAzimuth + delta * 0.15f + 360f) % 360f;
+        }
+        renderCompass();
+    }
+
+    private void renderCompass() {
+        if (rotationVectorSensor == null && magneticSensor == null) {
+            compassText.setText("呢部機冇方向感應器，用唔到指南針。");
+            return;
+        }
+        if (compassAzimuth < 0) {
+            compassText.setText("載入緊…（郁吓部機校準）");
+            return;
+        }
+        compassView.setAzimuth(compassAzimuth);
+        compassText.setText(String.format(Locale.getDefault(), "%s %.0f°",
+                cardinalText(compassAzimuth), compassAzimuth));
+    }
+
+    private String cardinalText(float azimuth) {
+        String[] names = {"北", "東北", "東", "東南",
+                "南", "西南", "西", "西北"};
+        int index = Math.round(azimuth / 45f) % 8;
+        return names[index];
+    }
+
+    /** Bubble level dial: bubble drifts toward the raised side. */
+    private static class LevelView extends View {
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint crossPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bubblePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float tiltX = 0f; // accelerometer x, m/s^2
+        private float tiltY = 0f;
+
+        LevelView(Context context) {
+            super(context);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(3f);
+            ringPaint.setColor(Color.parseColor("#938F99"));
+            crossPaint.setStyle(Paint.Style.STROKE);
+            crossPaint.setStrokeWidth(2f);
+            crossPaint.setColor(Color.parseColor("#49454F"));
+            bubblePaint.setStyle(Paint.Style.FILL);
+            bubblePaint.setColor(Color.parseColor("#D0BCFF"));
+        }
+
+        void setTilt(float x, float y) {
+            tiltX = x;
+            tiltY = y;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float radius = Math.min(cx, cy) - 8f;
+            canvas.drawCircle(cx, cy, radius, ringPaint);
+            canvas.drawCircle(cx, cy, radius * 0.18f, crossPaint);
+            canvas.drawLine(cx - radius, cy, cx + radius, cy, crossPaint);
+            canvas.drawLine(cx, cy - radius, cx, cy + radius, crossPaint);
+
+            float bubbleRadius = radius * 0.16f;
+            float maxOffset = radius - bubbleRadius - 4f;
+            // Bubble moves toward the raised side: +x when the right
+            // edge is up, up-screen when the top edge is up.
+            float offsetX = clamp(tiltX / 9.81f, -1f, 1f) * maxOffset;
+            float offsetY = -clamp(tiltY / 9.81f, -1f, 1f) * maxOffset;
+            boolean level = Math.abs(tiltX) < 0.35f && Math.abs(tiltY) < 0.35f;
+            bubblePaint.setColor(Color.parseColor(level ? "#7FD08C" : "#D0BCFF"));
+            canvas.drawCircle(cx + offsetX, cy + offsetY, bubbleRadius, bubblePaint);
+        }
+
+        private float clamp(float value, float min, float max) {
+            return Math.max(min, Math.min(max, value));
+        }
+    }
+
+    /** Compass dial: cardinals rotate under a fixed needle at the top. */
+    private static class CompassView extends View {
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint tickPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint northPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint needlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float azimuth = 0f;
+
+        CompassView(Context context) {
+            super(context);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(3f);
+            ringPaint.setColor(Color.parseColor("#938F99"));
+            tickPaint.setStyle(Paint.Style.STROKE);
+            tickPaint.setStrokeWidth(2f);
+            tickPaint.setColor(Color.parseColor("#49454F"));
+            textPaint.setColor(Color.parseColor("#E6E0E9"));
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            northPaint.setColor(Color.parseColor("#D0BCFF"));
+            northPaint.setTextAlign(Paint.Align.CENTER);
+            northPaint.setTypeface(Typeface.DEFAULT_BOLD);
+            needlePaint.setStyle(Paint.Style.FILL);
+            needlePaint.setColor(Color.parseColor("#D0BCFF"));
+        }
+
+        void setAzimuth(float degrees) {
+            azimuth = degrees;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float radius = Math.min(cx, cy) - 8f;
+            canvas.drawCircle(cx, cy, radius, ringPaint);
+
+            textPaint.setTextSize(radius * 0.22f);
+            northPaint.setTextSize(radius * 0.26f);
+            String[] labels = {"北", "東", "南", "西"};
+            for (int i = 0; i < 12; i++) {
+                double angle = Math.toRadians(i * 30f - azimuth - 90f);
+                float inner = radius * (i % 3 == 0 ? 0.82f : 0.9f);
+                canvas.drawLine(
+                        cx + (float) Math.cos(angle) * inner,
+                        cy + (float) Math.sin(angle) * inner,
+                        cx + (float) Math.cos(angle) * radius,
+                        cy + (float) Math.sin(angle) * radius,
+                        tickPaint);
+            }
+            for (int i = 0; i < 4; i++) {
+                double angle = Math.toRadians(i * 90f - azimuth - 90f);
+                float labelRadius = radius * 0.66f;
+                float x = cx + (float) Math.cos(angle) * labelRadius;
+                float y = cy + (float) Math.sin(angle) * labelRadius
+                        + radius * 0.08f;
+                canvas.drawText(labels[i], x, y, i == 0 ? northPaint : textPaint);
+            }
+
+            // Fixed needle pointing up (the way the phone faces).
+            android.graphics.Path needle = new android.graphics.Path();
+            needle.moveTo(cx, cy - radius - 2f);
+            needle.lineTo(cx - radius * 0.07f, cy - radius * 0.78f);
+            needle.lineTo(cx + radius * 0.07f, cy - radius * 0.78f);
+            needle.close();
+            canvas.drawPath(needle, needlePaint);
+        }
+    }
+
+    // ---------- Flashlight ----------
+
+    /** Back camera with a flash if there is one, else any flash camera. */
+    private String findTorchCameraId() {
+        if (cameraManager == null) {
+            return null;
+        }
+        String fallback = null;
+        try {
+            for (String id : cameraManager.getCameraIdList()) {
+                CameraCharacteristics characteristics =
+                        cameraManager.getCameraCharacteristics(id);
+                Boolean flash = characteristics.get(
+                        CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                if (flash != null && flash) {
+                    Integer facing = characteristics.get(
+                            CameraCharacteristics.LENS_FACING);
+                    if (facing != null
+                            && facing == CameraCharacteristics.LENS_FACING_BACK) {
+                        return id;
+                    }
+                    if (fallback == null) {
+                        fallback = id;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return fallback;
+    }
+
+    private void registerTorchCallback() {
+        if (cameraManager == null || torchCameraId == null
+                || torchCallbackRegistered) {
+            return;
+        }
+        try {
+            cameraManager.registerTorchCallback(torchCallback, mainHandler);
+            torchCallbackRegistered = true;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void unregisterTorchCallback() {
+        if (cameraManager == null || !torchCallbackRegistered) {
+            return;
+        }
+        try {
+            cameraManager.unregisterTorchCallback(torchCallback);
+        } catch (Exception ignored) {
+        }
+        torchCallbackRegistered = false;
+    }
+
+    private void setTorch(boolean on, boolean reportError) {
+        if (cameraManager == null || torchCameraId == null) {
+            return;
+        }
+        try {
+            cameraManager.setTorchMode(torchCameraId, on);
+            torchOn = on;
+            torchUnavailable = false;
+        } catch (CameraAccessException | IllegalArgumentException e) {
+            // Camera in use by another app, or torch busy.
+            torchUnavailable = true;
+            if (reportError && currentScreen == SCREEN_FLASHLIGHT) {
+                flashlightStatus.setText("開唔到閃光燈，可能相機俾其他 App 用緊。");
+            }
+        }
+        if (currentScreen == SCREEN_FLASHLIGHT) {
+            renderFlashlight();
+        }
+    }
+
+    private void startSos() {
+        if (torchCameraId == null) {
+            renderFlashlight();
+            return;
+        }
+        sosRunning = true;
+        sosStep = 0;
+        mainHandler.removeCallbacks(sosRunnable);
+        mainHandler.post(sosRunnable);
+        renderFlashlight();
+    }
+
+    private void stopSos() {
+        sosRunning = false;
+        mainHandler.removeCallbacks(sosRunnable);
+    }
+
+    private void renderFlashlight() {
+        if (torchCameraId == null) {
+            flashlightStatus.setText("呢部機冇閃光燈，用唔到手電筒。");
+            flashlightToggleButton.setEnabled(false);
+            flashlightSosButton.setEnabled(false);
+            return;
+        }
+        flashlightToggleButton.setEnabled(true);
+        flashlightSosButton.setEnabled(true);
+        if (sosRunning) {
+            flashlightStatus.setText("SOS 模式運行中（… --- …）");
+        } else if (torchUnavailable) {
+            flashlightStatus.setText("閃光燈暫時用唔到，可能相機俾其他 App 用緊。");
+        } else {
+            flashlightStatus.setText(torchOn ? "燈開咗" : "燈熄咗");
+        }
+        flashlightToggleButton.setText(torchOn && !sosRunning ? "熄燈" : "開燈");
+        flashlightSosButton.setText(sosRunning ? "停止 SOS" : "SOS 模式");
     }
 
     private int dp(int value) {
