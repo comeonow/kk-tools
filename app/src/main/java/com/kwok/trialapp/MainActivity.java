@@ -218,8 +218,14 @@ public class MainActivity extends Activity {
     private TextView flashlightStatus;
     private Button flashlightToggleButton;
     private Button flashlightSosButton;
+    private TextView flashlightBrightnessLabel;
+    private SeekBar flashlightBrightnessSeek;
     private CameraManager cameraManager;
     private String torchCameraId;
+    // Torch brightness levels (Android 13+ multi-level torch). Max 1
+    // means the device only has on/off, so no brightness control.
+    private int torchMaxLevel = 1;
+    private int torchLevel = 1;
     private boolean torchOn = false;
     private boolean torchUnavailable = false;
     private boolean torchCallbackRegistered = false;
@@ -437,8 +443,13 @@ public class MainActivity extends Activity {
         flashlightStatus = findViewById(R.id.flashlightStatus);
         flashlightToggleButton = findViewById(R.id.flashlightToggleButton);
         flashlightSosButton = findViewById(R.id.flashlightSosButton);
+        flashlightBrightnessLabel =
+                findViewById(R.id.flashlightBrightnessLabel);
+        flashlightBrightnessSeek =
+                findViewById(R.id.flashlightBrightnessSeek);
         cameraManager = getSystemService(CameraManager.class);
         torchCameraId = findTorchCameraId();
+        initTorchBrightness();
         flashlightToggleButton.setOnClickListener(v -> {
             // During SOS the button reads 「開燈」, so a tap must always
             // stop SOS and leave the lamp on, whatever the blink phase.
@@ -2067,12 +2078,85 @@ public class MainActivity extends Activity {
         torchCallbackRegistered = false;
     }
 
+    /**
+     * Set up the brightness slider. Multi-level torch needs Android 13+
+     * and hardware reporting more than one strength level; otherwise
+     * the slider is disabled with an explanation instead of faking it.
+     */
+    private void initTorchBrightness() {
+        if (Build.VERSION.SDK_INT >= 33 && cameraManager != null
+                && torchCameraId != null) {
+            try {
+                CameraCharacteristics characteristics =
+                        cameraManager.getCameraCharacteristics(torchCameraId);
+                Integer max = characteristics.get(CameraCharacteristics
+                        .FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
+                Integer def = characteristics.get(CameraCharacteristics
+                        .FLASH_INFO_STRENGTH_DEFAULT_LEVEL);
+                if (max != null && max > 1) {
+                    torchMaxLevel = max;
+                    torchLevel = def != null
+                            ? Math.max(1, Math.min(max, def)) : max;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (torchMaxLevel > 1) {
+            flashlightBrightnessSeek.setMax(torchMaxLevel - 1);
+            flashlightBrightnessSeek.setProgress(torchLevel - 1);
+            flashlightBrightnessSeek.setEnabled(true);
+        } else {
+            flashlightBrightnessSeek.setEnabled(false);
+        }
+        flashlightBrightnessSeek.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+                    @Override
+                    public void onProgressChanged(SeekBar seekBar,
+                            int progress, boolean fromUser) {
+                        torchLevel = progress + 1;
+                        renderTorchBrightnessLabel();
+                        if (fromUser && torchOn && !sosRunning) {
+                            // Apply live while the lamp is on. During
+                            // SOS the next on-phase picks the new level.
+                            setTorch(true, false);
+                        }
+                    }
+
+                    @Override
+                    public void onStartTrackingTouch(SeekBar seekBar) {
+                    }
+
+                    @Override
+                    public void onStopTrackingTouch(SeekBar seekBar) {
+                    }
+                });
+        renderTorchBrightnessLabel();
+    }
+
+    private void renderTorchBrightnessLabel() {
+        if (torchMaxLevel > 1) {
+            int percent = Math.round(
+                    torchLevel * 100f / torchMaxLevel);
+            flashlightBrightnessLabel.setText(
+                    "亮度 " + percent + "%（第 " + torchLevel
+                            + " / " + torchMaxLevel + " 級）");
+        } else {
+            flashlightBrightnessLabel.setText(
+                    "亮度：呢部機唔支援調教（要 Android 13 或以上兼硬件支援多級亮度）");
+        }
+    }
+
     private void setTorch(boolean on, boolean reportError) {
         if (cameraManager == null || torchCameraId == null) {
             return;
         }
         try {
-            cameraManager.setTorchMode(torchCameraId, on);
+            if (on && Build.VERSION.SDK_INT >= 33 && torchMaxLevel > 1) {
+                cameraManager.turnOnTorchWithStrengthLevel(
+                        torchCameraId, torchLevel);
+            } else {
+                cameraManager.setTorchMode(torchCameraId, on);
+            }
             torchOn = on;
             torchUnavailable = false;
         } catch (CameraAccessException | IllegalArgumentException e) {
@@ -2109,6 +2193,7 @@ public class MainActivity extends Activity {
             flashlightStatus.setText("呢部機冇閃光燈，用唔到手電筒。");
             flashlightToggleButton.setEnabled(false);
             flashlightSosButton.setEnabled(false);
+            flashlightBrightnessSeek.setEnabled(false);
             return;
         }
         flashlightToggleButton.setEnabled(true);
