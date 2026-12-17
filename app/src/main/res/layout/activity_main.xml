@@ -792,6 +792,23 @@
                     android:textAllCaps="false"
                     android:textColor="@color/md_on_primary"
                     android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/flashlightBrightnessLabel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="24dp"
+                    android:gravity="center"
+                    android:text="亮度"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="15sp" />
+
+                <SeekBar
+                    android:id="@+id/flashlightBrightnessSeek"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:minHeight="48dp" />
             </LinearLayout>
         </LinearLayout>
 
