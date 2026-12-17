@@ -282,8 +282,11 @@ public class MainActivity extends Activity {
         wifiStatus = findViewById(R.id.wifiStatus);
         wifiRows = findViewById(R.id.wifiRows);
         wifiLocationButton = findViewById(R.id.wifiLocationButton);
+        // Request COARSE together with FINE: on some Android 12 releases
+        // (targetSdk 34) a FINE-only request can be silently ignored.
         wifiLocationButton.setOnClickListener(v -> requestPermissions(
-                new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, REQ_LOCATION));
+                new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_LOCATION));
         findViewById(R.id.wifiRefreshButton).setOnClickListener(v -> renderWifi());
 
         storageRows = findViewById(R.id.storageRows);
@@ -316,8 +319,11 @@ public class MainActivity extends Activity {
         cameraManager = getSystemService(CameraManager.class);
         torchCameraId = findTorchCameraId();
         flashlightToggleButton.setOnClickListener(v -> {
+            // During SOS the button reads 「開燈」, so a tap must always
+            // stop SOS and leave the lamp on, whatever the blink phase.
+            boolean wasSos = sosRunning;
             stopSos();
-            setTorch(!torchOn, true);
+            setTorch(wasSos ? true : !torchOn, true);
         });
         flashlightSosButton.setOnClickListener(v -> {
             if (sosRunning) {
@@ -1244,7 +1250,8 @@ public class MainActivity extends Activity {
         } else if (!hasLocationPermission()) {
             // Android hides the SSID unless the app holds location
             // permission; only ask when the user taps the button.
-            addInfoRow(wifiRows, "網絡名稱", "需要定位權限先睇到（Android 規定）");
+            addInfoRow(wifiRows, "網絡名稱",
+                    "需要定位權限先睇到，請揀「精確位置」（大概位置睇唔到）");
             wifiLocationButton.setVisibility(View.VISIBLE);
         } else {
             addInfoRow(wifiRows, "網絡名稱", "讀唔到（可能要開定位服務）");
@@ -1860,7 +1867,12 @@ public class MainActivity extends Activity {
         }
         flashlightToggleButton.setEnabled(true);
         flashlightSosButton.setEnabled(true);
-        if (sosRunning) {
+        if (sosRunning && torchUnavailable) {
+            // SOS loop keeps retrying, but the lamp is not actually
+            // flashing right now — say so instead of masking it.
+            flashlightStatus.setText(
+                    "SOS 模式運行中，但閃光燈暫時用唔到（相機可能俾其他 App 用緊），會自動重試");
+        } else if (sosRunning) {
             flashlightStatus.setText("SOS 模式運行中（… --- …）");
         } else if (torchUnavailable) {
             flashlightStatus.setText("閃光燈暫時用唔到，可能相機俾其他 App 用緊。");
