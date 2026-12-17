@@ -37,6 +37,9 @@ import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.BatteryManager;
@@ -44,11 +47,18 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
+import android.os.SystemClock;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.Surface;
+import android.view.ViewGroup;
 import android.view.View;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.io.File;
@@ -56,6 +66,7 @@ import java.lang.reflect.Method;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -127,6 +138,10 @@ public class MainActivity extends Activity {
     private static final int SCREEN_STORAGE = 4;
     private static final int SCREEN_LEVEL = 5;
     private static final int SCREEN_FLASHLIGHT = 6;
+    private static final int SCREEN_DEVICE = 7;
+    private static final int SCREEN_SCREEN_TEST = 8;
+    private static final int SCREEN_TONE = 9;
+    private static final int SCREEN_MAGNET = 10;
     private static final String STATE_SCREEN = "currentScreen";
     private int currentScreen = SCREEN_HOME;
 
@@ -254,6 +269,100 @@ public class MainActivity extends Activity {
                 }
             };
 
+    // Device + sensors tool
+    private View deviceLayout;
+    private LinearLayout deviceRows;
+    private LinearLayout sensorRows;
+    private final Map<Sensor, TextView> sensorValueViews = new HashMap<>();
+    private final Map<Sensor, Long> sensorLastUpdate = new HashMap<>();
+    private boolean allSensorsRegistered = false;
+    private final SensorEventListener allSensorListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (currentScreen != SCREEN_DEVICE) {
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            Long last = sensorLastUpdate.get(event.sensor);
+            if (last != null && now - last < 250) {
+                return; // throttle UI updates per sensor
+            }
+            sensorLastUpdate.put(event.sensor, now);
+            TextView view = sensorValueViews.get(event.sensor);
+            if (view != null) {
+                view.setText(sensorLabel(event.sensor) + "\n"
+                        + formatSensorValues(event.values));
+            }
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
+
+    // Screen test tool
+    private View screenTestLayout;
+    private TextView touchTestText;
+    private View colorTestOverlay;
+    private int colorTestIndex = 0;
+    private static final int[] COLOR_TEST_COLORS = {
+            Color.RED, Color.GREEN, Color.BLUE, Color.WHITE, Color.BLACK};
+    private static final String[] COLOR_TEST_NAMES = {"紅", "綠", "藍", "白", "黑"};
+
+    // Tone generator tool
+    private View toneLayout;
+    private TextView toneFreqText;
+    private SeekBar toneFreqSeek;
+    private Button toneToggleButton;
+    private volatile boolean tonePlaying = false;
+    private volatile double toneFrequency = 440.0;
+    private Thread toneThread;
+    // Bumped on every start/stop so a dying generator thread can
+    // never switch off (or overlap) a newer playback.
+    private volatile int toneGeneration = 0;
+
+    // Magnetometer tool
+    private View magnetLayout;
+    private TextView magnetValue;
+    private TextView magnetStrength;
+    private TextView magnetAxes;
+    private boolean magnetRegistered = false;
+    private final SensorEventListener magnetListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (currentScreen != SCREEN_MAGNET || event.values.length < 3) {
+                return;
+            }
+            float x = event.values[0];
+            float y = event.values[1];
+            float z = event.values[2];
+            double total = Math.sqrt(x * x + y * y + z * z);
+            magnetValue.setText(String.format(Locale.US, "%.1f µT", total));
+            magnetAxes.setText(String.format(Locale.US,
+                    "X %.1f   Y %.1f   Z %.1f µT", x, y, z));
+            String label;
+            if (total < 30) {
+                label = "弱（低過一般地球磁場）";
+            } else if (total < 70) {
+                label = "正常（地球磁場範圍）";
+            } else if (total < 150) {
+                label = "強（附近可能有磁性物件）";
+            } else {
+                label = "好強（貼近磁石或者金屬）";
+            }
+            int blocks = (int) Math.min(20, total / 10);
+            StringBuilder bar = new StringBuilder();
+            for (int i = 0; i < 20; i++) {
+                bar.append(i < blocks ? '▓' : '░');
+            }
+            magnetStrength.setText(bar + "\n" + label);
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -266,18 +375,30 @@ public class MainActivity extends Activity {
         storageLayout = findViewById(R.id.storageLayout);
         levelLayout = findViewById(R.id.levelLayout);
         flashlightLayout = findViewById(R.id.flashlightLayout);
+        deviceLayout = findViewById(R.id.deviceLayout);
+        screenTestLayout = findViewById(R.id.screenTestLayout);
+        toneLayout = findViewById(R.id.toneLayout);
+        magnetLayout = findViewById(R.id.magnetLayout);
         findViewById(R.id.bluetoothToolCard).setOnClickListener(v -> showBluetoothTool());
         findViewById(R.id.phoneBatteryToolCard).setOnClickListener(v -> showPhoneBatteryTool());
         findViewById(R.id.wifiToolCard).setOnClickListener(v -> showWifiTool());
         findViewById(R.id.storageToolCard).setOnClickListener(v -> showStorageTool());
         findViewById(R.id.levelToolCard).setOnClickListener(v -> showLevelTool());
         findViewById(R.id.flashlightToolCard).setOnClickListener(v -> showFlashlightTool());
+        findViewById(R.id.deviceToolCard).setOnClickListener(v -> showDeviceTool());
+        findViewById(R.id.screenTestToolCard).setOnClickListener(v -> showScreenTestTool());
+        findViewById(R.id.toneToolCard).setOnClickListener(v -> showToneTool());
+        findViewById(R.id.magnetToolCard).setOnClickListener(v -> showMagnetTool());
         findViewById(R.id.backButton).setOnClickListener(v -> showHome());
         findViewById(R.id.phoneBatteryBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.wifiBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.storageBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.levelBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.flashlightBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.deviceBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.screenTestBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.toneBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.magnetBackButton).setOnClickListener(v -> showHome());
 
         wifiStatus = findViewById(R.id.wifiStatus);
         wifiRows = findViewById(R.id.wifiRows);
@@ -348,6 +469,59 @@ public class MainActivity extends Activity {
             refreshBluetooth(true);
         });
 
+        deviceRows = findViewById(R.id.deviceRows);
+        sensorRows = findViewById(R.id.sensorRows);
+
+        touchTestText = findViewById(R.id.touchTestText);
+        TouchTestView touchTestView = new TouchTestView(this);
+        ((LinearLayout) findViewById(R.id.touchTestContainer)).addView(touchTestView,
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, dp(340)));
+        findViewById(R.id.colorTestStartButton)
+                .setOnClickListener(v -> startColorTest(0));
+        findViewById(R.id.colorRedButton).setOnClickListener(v -> startColorTest(0));
+        findViewById(R.id.colorGreenButton).setOnClickListener(v -> startColorTest(1));
+        findViewById(R.id.colorBlueButton).setOnClickListener(v -> startColorTest(2));
+        findViewById(R.id.colorWhiteButton).setOnClickListener(v -> startColorTest(3));
+        findViewById(R.id.colorBlackButton).setOnClickListener(v -> startColorTest(4));
+
+        toneFreqText = findViewById(R.id.toneFreqText);
+        toneFreqSeek = findViewById(R.id.toneFreqSeek);
+        toneToggleButton = findViewById(R.id.toneToggleButton);
+        toneFreqSeek.setProgress(progressForFrequency(toneFrequency));
+        toneFreqSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                toneFrequency = frequencyForProgress(progress);
+                renderToneFrequency();
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
+        });
+        findViewById(R.id.tonePreset100).setOnClickListener(v -> setToneFrequency(100));
+        findViewById(R.id.tonePreset440).setOnClickListener(v -> setToneFrequency(440));
+        findViewById(R.id.tonePreset1000).setOnClickListener(v -> setToneFrequency(1000));
+        findViewById(R.id.tonePreset10000).setOnClickListener(v -> setToneFrequency(10000));
+        toneToggleButton.setOnClickListener(v -> {
+            if (tonePlaying) {
+                stopTone();
+            } else {
+                startTone();
+            }
+            renderToneButton();
+        });
+        renderToneFrequency();
+
+        magnetValue = findViewById(R.id.magnetValue);
+        magnetStrength = findViewById(R.id.magnetStrength);
+        magnetAxes = findViewById(R.id.magnetAxes);
+
         registerBluetoothReceiver();
         registerPhoneBatteryReceiver();
 
@@ -372,6 +546,18 @@ public class MainActivity extends Activity {
                     break;
                 case SCREEN_FLASHLIGHT:
                     showFlashlightTool();
+                    break;
+                case SCREEN_DEVICE:
+                    showDeviceTool();
+                    break;
+                case SCREEN_SCREEN_TEST:
+                    showScreenTestTool();
+                    break;
+                case SCREEN_TONE:
+                    showToneTool();
+                    break;
+                case SCREEN_MAGNET:
+                    showMagnetTool();
                     break;
                 default:
                     showHome();
@@ -400,6 +586,10 @@ public class MainActivity extends Activity {
             setTorch(false, false);
         }
         unregisterTorchCallback();
+        unregisterAllSensors();
+        unregisterMagnet();
+        stopTone();
+        exitColorTest();
         homeLayout.setVisibility(View.GONE);
         bluetoothLayout.setVisibility(View.GONE);
         phoneBatteryLayout.setVisibility(View.GONE);
@@ -407,6 +597,10 @@ public class MainActivity extends Activity {
         storageLayout.setVisibility(View.GONE);
         levelLayout.setVisibility(View.GONE);
         flashlightLayout.setVisibility(View.GONE);
+        deviceLayout.setVisibility(View.GONE);
+        screenTestLayout.setVisibility(View.GONE);
+        toneLayout.setVisibility(View.GONE);
+        magnetLayout.setVisibility(View.GONE);
     }
 
     private void showHome() {
@@ -464,9 +658,48 @@ public class MainActivity extends Activity {
         renderFlashlight();
     }
 
+    private void showDeviceTool() {
+        currentScreen = SCREEN_DEVICE;
+        hideAllScreens();
+        deviceLayout.setVisibility(View.VISIBLE);
+        renderDeviceInfo();
+        buildSensorList();
+        registerAllSensors();
+    }
+
+    private void showScreenTestTool() {
+        currentScreen = SCREEN_SCREEN_TEST;
+        hideAllScreens();
+        screenTestLayout.setVisibility(View.VISIBLE);
+    }
+
+    private void showToneTool() {
+        currentScreen = SCREEN_TONE;
+        hideAllScreens();
+        toneLayout.setVisibility(View.VISIBLE);
+        renderToneFrequency();
+        renderToneButton();
+    }
+
+    private void showMagnetTool() {
+        currentScreen = SCREEN_MAGNET;
+        hideAllScreens();
+        magnetLayout.setVisibility(View.VISIBLE);
+        if (magneticSensor == null) {
+            magnetValue.setText("不支援");
+            magnetStrength.setText("呢部機冇磁力感應器，用唔到磁力計。");
+            magnetAxes.setText("");
+        } else {
+            magnetValue.setText("載入緊…");
+            registerMagnet();
+        }
+    }
+
     @Override
     public void onBackPressed() {
-        if (currentScreen != SCREEN_HOME) {
+        if (colorTestOverlay != null) {
+            exitColorTest();
+        } else if (currentScreen != SCREEN_HOME) {
             showHome();
         } else {
             super.onBackPressed();
@@ -498,6 +731,11 @@ public class MainActivity extends Activity {
         } else if (currentScreen == SCREEN_FLASHLIGHT) {
             registerTorchCallback();
             renderFlashlight();
+        } else if (currentScreen == SCREEN_DEVICE) {
+            renderDeviceInfo();
+            registerAllSensors();
+        } else if (currentScreen == SCREEN_MAGNET) {
+            registerMagnet();
         }
     }
 
@@ -513,6 +751,10 @@ public class MainActivity extends Activity {
             setTorch(false, false);
         }
         unregisterTorchCallback();
+        unregisterAllSensors();
+        unregisterMagnet();
+        stopTone();
+        exitColorTest();
         super.onPause();
     }
 
@@ -547,6 +789,10 @@ public class MainActivity extends Activity {
             setTorch(false, false);
         }
         unregisterTorchCallback();
+        unregisterAllSensors();
+        unregisterMagnet();
+        stopTone();
+        exitColorTest();
         super.onDestroy();
     }
 
@@ -1881,6 +2127,365 @@ public class MainActivity extends Activity {
         }
         flashlightToggleButton.setText(torchOn && !sosRunning ? "熄燈" : "開燈");
         flashlightSosButton.setText(sosRunning ? "停止 SOS" : "SOS 模式");
+    }
+
+    // ---------- Device + sensors ----------
+
+    private void renderDeviceInfo() {
+        deviceRows.removeAllViews();
+        addInfoRow(deviceRows, "裝置",
+                Build.MANUFACTURER + " " + Build.MODEL);
+        addInfoRow(deviceRows, "Android",
+                Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        addInfoRow(deviceRows, "CPU ABI",
+                Build.SUPPORTED_ABIS == null ? "未知"
+                        : String.join(", ", Build.SUPPORTED_ABIS));
+        DisplayMetrics metrics = new DisplayMetrics();
+        float refreshRate = 0f;
+        try {
+            android.view.Display display =
+                    getWindowManager().getDefaultDisplay();
+            display.getRealMetrics(metrics);
+            refreshRate = display.getRefreshRate();
+        } catch (Exception ignored) {
+            metrics = getResources().getDisplayMetrics();
+        }
+        addInfoRow(deviceRows, "螢幕",
+                metrics.widthPixels + " × " + metrics.heightPixels
+                        + "，density " + metrics.densityDpi + " dpi"
+                        + (refreshRate > 0
+                                ? String.format(Locale.US, "，%.0f Hz", refreshRate)
+                                : ""));
+        long uptimeMs = SystemClock.elapsedRealtime();
+        long days = uptimeMs / 86400000L;
+        long hours = (uptimeMs / 3600000L) % 24;
+        long minutes = (uptimeMs / 60000L) % 60;
+        addInfoRow(deviceRows, "開機時長",
+                (days > 0 ? days + " 日 " : "") + hours + " 小時 " + minutes + " 分鐘");
+    }
+
+    private String sensorLabel(Sensor sensor) {
+        return sensor.getName() + "（" + sensor.getVendor() + "）";
+    }
+
+    private String formatSensorValues(float[] values) {
+        if (values == null || values.length == 0) {
+            return "冇讀數";
+        }
+        StringBuilder sb = new StringBuilder();
+        int count = Math.min(values.length, 4);
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                sb.append("，");
+            }
+            sb.append(String.format(Locale.US, "%.2f", values[i]));
+        }
+        if (values.length > count) {
+            sb.append(" …");
+        }
+        return sb.toString();
+    }
+
+    private void buildSensorList() {
+        sensorRows.removeAllViews();
+        sensorValueViews.clear();
+        sensorLastUpdate.clear();
+        if (sensorManager == null) {
+            addInfoRow(sensorRows, "感應器", "呢部機讀唔到感應器清單");
+            return;
+        }
+        List<Sensor> sensors = sensorManager.getSensorList(Sensor.TYPE_ALL);
+        if (sensors == null || sensors.isEmpty()) {
+            addInfoRow(sensorRows, "感應器", "冇偵測到任何感應器");
+            return;
+        }
+        for (Sensor sensor : sensors) {
+            TextView row = new TextView(this);
+            String note;
+            if (sensor.getType() == Sensor.TYPE_HEART_RATE) {
+                // Needs BODY_SENSORS permission; this tool adds no new
+                // sensitive permissions, so it is listed but not read.
+                note = "需要身體感應器權限，唔讀取";
+            } else {
+                note = "等待讀數…";
+            }
+            row.setText(sensorLabel(sensor) + "\n" + note);
+            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            row.setTextColor(getColor(R.color.md_on_surface));
+            row.setBackgroundResource(R.drawable.bg_device);
+            int pad = dp(14);
+            row.setPadding(pad, pad, pad, pad);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            params.topMargin = dp(8);
+            row.setLayoutParams(params);
+            sensorRows.addView(row);
+            sensorValueViews.put(sensor, row);
+        }
+    }
+
+    private void registerAllSensors() {
+        if (sensorManager == null || allSensorsRegistered) {
+            return;
+        }
+        boolean any = false;
+        for (Sensor sensor : sensorValueViews.keySet()) {
+            if (sensor.getType() == Sensor.TYPE_HEART_RATE) {
+                continue;
+            }
+            try {
+                any |= sensorManager.registerListener(
+                        allSensorListener, sensor, SensorManager.SENSOR_DELAY_UI);
+            } catch (Exception ignored) {
+                // One bad sensor must not take the whole list down.
+            }
+        }
+        allSensorsRegistered = any;
+    }
+
+    private void unregisterAllSensors() {
+        if (sensorManager != null && allSensorsRegistered) {
+            sensorManager.unregisterListener(allSensorListener);
+        }
+        allSensorsRegistered = false;
+    }
+
+    // ---------- Screen test ----------
+
+    private void startColorTest(int index) {
+        exitColorTest();
+        colorTestIndex = index;
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(COLOR_TEST_COLORS[colorTestIndex]);
+        TextView hint = new TextView(this);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        hint.setPadding(dp(16), dp(12), dp(16), dp(12));
+        FrameLayout.LayoutParams hintParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        overlay.addView(hint, hintParams);
+        overlay.setOnClickListener(v -> {
+            colorTestIndex = (colorTestIndex + 1) % COLOR_TEST_COLORS.length;
+            overlay.setBackgroundColor(COLOR_TEST_COLORS[colorTestIndex]);
+            updateColorTestHint(hint);
+        });
+        overlay.setOnLongClickListener(v -> {
+            exitColorTest();
+            return true;
+        });
+        updateColorTestHint(hint);
+        getWindow().addContentView(overlay, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        colorTestOverlay = overlay;
+    }
+
+    private void updateColorTestHint(TextView hint) {
+        hint.setText(COLOR_TEST_NAMES[colorTestIndex]
+                + "色：撳一下轉下一隻色，長按或者返回掣離開");
+        // Keep the hint readable on white as well as on dark colours.
+        hint.setTextColor(colorTestIndex == 3 ? Color.BLACK : Color.WHITE);
+    }
+
+    private void exitColorTest() {
+        if (colorTestOverlay != null) {
+            ViewGroup parent = (ViewGroup) colorTestOverlay.getParent();
+            if (parent != null) {
+                parent.removeView(colorTestOverlay);
+            }
+            colorTestOverlay = null;
+        }
+    }
+
+    private class TouchTestView extends View {
+        private final Map<Integer, float[]> points = new HashMap<>();
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        TouchTestView(Context context) {
+            super(context);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(2));
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (getParent() != null) {
+                getParent().requestDisallowInterceptTouchEvent(true);
+            }
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                points.clear();
+            } else {
+                if (action == MotionEvent.ACTION_POINTER_UP) {
+                    points.remove(event.getPointerId(event.getActionIndex()));
+                }
+                for (int i = 0; i < event.getPointerCount(); i++) {
+                    int id = event.getPointerId(i);
+                    if (action == MotionEvent.ACTION_POINTER_UP
+                            && id == event.getPointerId(event.getActionIndex())) {
+                        continue;
+                    }
+                    points.put(id, new float[]{event.getX(i), event.getY(i)});
+                }
+            }
+            renderTouchText();
+            invalidate();
+            return true;
+        }
+
+        private void renderTouchText() {
+            if (touchTestText == null) {
+                return;
+            }
+            StringBuilder sb = new StringBuilder("觸點：" + points.size());
+            for (Map.Entry<Integer, float[]> entry : points.entrySet()) {
+                sb.append(String.format(Locale.US, "\n#%d  x=%.0f  y=%.0f",
+                        entry.getKey(), entry.getValue()[0], entry.getValue()[1]));
+            }
+            touchTestText.setText(sb.toString());
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            paint.setColor(getColor(R.color.md_primary));
+            for (float[] point : points.values()) {
+                canvas.drawCircle(point[0], point[1], dp(36), paint);
+                canvas.drawLine(point[0] - dp(48), point[1],
+                        point[0] + dp(48), point[1], paint);
+                canvas.drawLine(point[0], point[1] - dp(48),
+                        point[0], point[1] + dp(48), paint);
+            }
+        }
+    }
+
+    // ---------- Tone generator ----------
+
+    // Logarithmic slider: progress 0..1000 maps to 20Hz..20kHz, so the
+    // low end (where hearing is most sensitive to steps) gets fine
+    // control instead of the whole slider being treble.
+    private double frequencyForProgress(int progress) {
+        return 20.0 * Math.pow(1000.0, progress / 1000.0);
+    }
+
+    private int progressForFrequency(double frequency) {
+        double clamped = Math.max(20.0, Math.min(20000.0, frequency));
+        return (int) Math.round(1000.0 * Math.log(clamped / 20.0) / Math.log(1000.0));
+    }
+
+    private void setToneFrequency(double frequency) {
+        toneFrequency = frequency;
+        toneFreqSeek.setProgress(progressForFrequency(frequency));
+        renderToneFrequency();
+    }
+
+    private void renderToneFrequency() {
+        if (toneFreqText != null) {
+            toneFreqText.setText(toneFrequency >= 1000
+                    ? String.format(Locale.US, "%.2f kHz", toneFrequency / 1000.0)
+                    : String.format(Locale.US, "%.0f Hz", toneFrequency));
+        }
+    }
+
+    private void renderToneButton() {
+        if (toneToggleButton != null) {
+            toneToggleButton.setText(tonePlaying ? "停止" : "播放");
+        }
+    }
+
+    private void startTone() {
+        if (tonePlaying) {
+            return;
+        }
+        tonePlaying = true;
+        final int generation = ++toneGeneration;
+        toneThread = new Thread(() -> {
+            int sampleRate = 44100;
+            int minBuffer = AudioTrack.getMinBufferSize(sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            if (minBuffer <= 0) {
+                if (generation == toneGeneration) {
+                    tonePlaying = false;
+                }
+                mainHandler.post(this::renderToneButton);
+                return;
+            }
+            AudioTrack track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(minBuffer, 4096))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            try {
+                track.play();
+                short[] buffer = new short[1024];
+                double phase = 0.0;
+                // Low fixed amplitude: a test tone must never blast.
+                double amplitude = 0.15 * Short.MAX_VALUE;
+                while (tonePlaying && generation == toneGeneration) {
+                    double step = 2.0 * Math.PI * toneFrequency / sampleRate;
+                    for (int i = 0; i < buffer.length; i++) {
+                        buffer[i] = (short) (amplitude * Math.sin(phase));
+                        phase += step;
+                        if (phase > 2.0 * Math.PI) {
+                            phase -= 2.0 * Math.PI;
+                        }
+                    }
+                    if (track.write(buffer, 0, buffer.length) < 0) {
+                        break;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Audio route gone etc.: just stop quietly.
+            } finally {
+                if (generation == toneGeneration) {
+                    tonePlaying = false;
+                }
+                try {
+                    track.pause();
+                    track.flush();
+                    track.stop();
+                } catch (Exception ignored) {
+                }
+                track.release();
+                mainHandler.post(this::renderToneButton);
+            }
+        }, "kk-tone");
+        toneThread.start();
+    }
+
+    private void stopTone() {
+        // The generator thread checks this flag every chunk (~23ms)
+        // and releases the AudioTrack itself; no join on the UI thread.
+        toneGeneration++;
+        tonePlaying = false;
+        renderToneButton();
+    }
+
+    // ---------- Magnetometer ----------
+
+    private void registerMagnet() {
+        if (sensorManager == null || magneticSensor == null || magnetRegistered) {
+            return;
+        }
+        magnetRegistered = sensorManager.registerListener(
+                magnetListener, magneticSensor, SensorManager.SENSOR_DELAY_UI);
+    }
+
+    private void unregisterMagnet() {
+        if (sensorManager != null && magnetRegistered) {
+            sensorManager.unregisterListener(magnetListener);
+        }
+        magnetRegistered = false;
     }
 
     private int dp(int value) {
