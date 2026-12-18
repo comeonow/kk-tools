@@ -12,6 +12,8 @@ import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -27,7 +29,12 @@ import android.hardware.SensorManager;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
+import android.location.GnssStatus;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
 import android.net.ConnectivityManager;
+import android.net.Uri;
 import android.net.DhcpInfo;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -65,7 +72,9 @@ import java.io.File;
 import java.lang.reflect.Method;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -142,6 +151,7 @@ public class MainActivity extends Activity {
     private static final int SCREEN_SCREEN_TEST = 8;
     private static final int SCREEN_TONE = 9;
     private static final int SCREEN_MAGNET = 10;
+    private static final int SCREEN_GPS = 11;
     private static final String STATE_SCREEN = "currentScreen";
     private int currentScreen = SCREEN_HOME;
 
@@ -327,6 +337,72 @@ public class MainActivity extends Activity {
     // never switch off (or overlap) a newer playback.
     private volatile int toneGeneration = 0;
 
+    // GPS tool
+    private View gpsLayout;
+    private TextView gpsStatus;
+    private LinearLayout gpsRows;
+    private Button gpsPermissionButton;
+    private Button gpsCopyButton;
+    private Button gpsMapsButton;
+    private LocationManager locationManager;
+    private Location lastLocation;
+    private boolean gpsListening = false;
+    private int gnssUsed = -1;
+    private int gnssTotal = -1;
+    private final LocationListener gpsListener = new LocationListener() {
+        @Override
+        public void onLocationChanged(Location location) {
+            // Prefer GPS fixes; a network fix only fills in until GPS
+            // locks, and never overwrites a fresher GPS position.
+            if (lastLocation != null
+                    && LocationManager.GPS_PROVIDER.equals(lastLocation.getProvider())
+                    && !LocationManager.GPS_PROVIDER.equals(location.getProvider())
+                    && location.getTime() - lastLocation.getTime() < 30000) {
+                return;
+            }
+            lastLocation = location;
+            if (currentScreen == SCREEN_GPS) {
+                renderGps();
+            }
+        }
+
+        @Override
+        public void onProviderEnabled(String provider) {
+            if (currentScreen == SCREEN_GPS) {
+                startGps();
+            }
+        }
+
+        @Override
+        public void onProviderDisabled(String provider) {
+            if (currentScreen == SCREEN_GPS) {
+                renderGps();
+            }
+        }
+
+        @Override
+        public void onStatusChanged(String provider, int status,
+                Bundle extras) {
+        }
+    };
+    private final GnssStatus.Callback gnssCallback =
+            new GnssStatus.Callback() {
+                @Override
+                public void onSatelliteStatusChanged(GnssStatus status) {
+                    int used = 0;
+                    for (int i = 0; i < status.getSatelliteCount(); i++) {
+                        if (status.usedInFix(i)) {
+                            used++;
+                        }
+                    }
+                    gnssTotal = status.getSatelliteCount();
+                    gnssUsed = used;
+                    if (currentScreen == SCREEN_GPS && lastLocation != null) {
+                        renderGps();
+                    }
+                }
+            };
+
     // Magnetometer tool
     private View magnetLayout;
     private TextView magnetValue;
@@ -385,6 +461,7 @@ public class MainActivity extends Activity {
         screenTestLayout = findViewById(R.id.screenTestLayout);
         toneLayout = findViewById(R.id.toneLayout);
         magnetLayout = findViewById(R.id.magnetLayout);
+        gpsLayout = findViewById(R.id.gpsLayout);
         findViewById(R.id.bluetoothToolCard).setOnClickListener(v -> showBluetoothTool());
         findViewById(R.id.phoneBatteryToolCard).setOnClickListener(v -> showPhoneBatteryTool());
         findViewById(R.id.wifiToolCard).setOnClickListener(v -> showWifiTool());
@@ -395,6 +472,7 @@ public class MainActivity extends Activity {
         findViewById(R.id.screenTestToolCard).setOnClickListener(v -> showScreenTestTool());
         findViewById(R.id.toneToolCard).setOnClickListener(v -> showToneTool());
         findViewById(R.id.magnetToolCard).setOnClickListener(v -> showMagnetTool());
+        findViewById(R.id.gpsToolCard).setOnClickListener(v -> showGpsTool());
         findViewById(R.id.backButton).setOnClickListener(v -> showHome());
         findViewById(R.id.phoneBatteryBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.wifiBackButton).setOnClickListener(v -> showHome());
@@ -405,6 +483,7 @@ public class MainActivity extends Activity {
         findViewById(R.id.screenTestBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.toneBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.magnetBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.gpsBackButton).setOnClickListener(v -> showHome());
 
         wifiStatus = findViewById(R.id.wifiStatus);
         wifiRows = findViewById(R.id.wifiRows);
@@ -529,6 +608,19 @@ public class MainActivity extends Activity {
         });
         renderToneFrequency();
 
+        gpsStatus = findViewById(R.id.gpsStatus);
+        gpsRows = findViewById(R.id.gpsRows);
+        gpsPermissionButton = findViewById(R.id.gpsPermissionButton);
+        gpsCopyButton = findViewById(R.id.gpsCopyButton);
+        gpsMapsButton = findViewById(R.id.gpsMapsButton);
+        locationManager = getSystemService(LocationManager.class);
+        gpsPermissionButton.setOnClickListener(v -> requestPermissions(
+                new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION},
+                REQ_LOCATION));
+        gpsCopyButton.setOnClickListener(v -> copyGpsCoordinates());
+        gpsMapsButton.setOnClickListener(v -> openGpsInMaps());
+
         magnetValue = findViewById(R.id.magnetValue);
         magnetStrength = findViewById(R.id.magnetStrength);
         magnetAxes = findViewById(R.id.magnetAxes);
@@ -570,6 +662,9 @@ public class MainActivity extends Activity {
                 case SCREEN_MAGNET:
                     showMagnetTool();
                     break;
+                case SCREEN_GPS:
+                    showGpsTool();
+                    break;
                 default:
                     showHome();
                     break;
@@ -599,6 +694,7 @@ public class MainActivity extends Activity {
         unregisterTorchCallback();
         unregisterAllSensors();
         unregisterMagnet();
+        stopGps();
         stopTone();
         exitColorTest();
         homeLayout.setVisibility(View.GONE);
@@ -612,6 +708,7 @@ public class MainActivity extends Activity {
         screenTestLayout.setVisibility(View.GONE);
         toneLayout.setVisibility(View.GONE);
         magnetLayout.setVisibility(View.GONE);
+        gpsLayout.setVisibility(View.GONE);
     }
 
     private void showHome() {
@@ -706,6 +803,13 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showGpsTool() {
+        currentScreen = SCREEN_GPS;
+        hideAllScreens();
+        gpsLayout.setVisibility(View.VISIBLE);
+        startGps();
+    }
+
     @Override
     public void onBackPressed() {
         if (colorTestOverlay != null) {
@@ -747,6 +851,8 @@ public class MainActivity extends Activity {
             registerAllSensors();
         } else if (currentScreen == SCREEN_MAGNET) {
             registerMagnet();
+        } else if (currentScreen == SCREEN_GPS) {
+            startGps();
         }
     }
 
@@ -764,6 +870,7 @@ public class MainActivity extends Activity {
         unregisterTorchCallback();
         unregisterAllSensors();
         unregisterMagnet();
+        stopGps();
         stopTone();
         exitColorTest();
         super.onPause();
@@ -989,6 +1096,8 @@ public class MainActivity extends Activity {
             // without it the explanation row and button stay.
             if (currentScreen == SCREEN_WIFI) {
                 renderWifi();
+            } else if (currentScreen == SCREEN_GPS) {
+                startGps();
             }
         }
     }
@@ -1362,6 +1471,170 @@ public class MainActivity extends Activity {
         params.topMargin = dp(8);
         row.setLayoutParams(params);
         parent.addView(row);
+    }
+
+
+    // ---------- GPS ----------
+
+    private void startGps() {
+        if (locationManager == null) {
+            gpsStatus.setText("呢部機冇定位服務。");
+            gpsPermissionButton.setVisibility(View.GONE);
+            return;
+        }
+        if (!hasLocationPermission()) {
+            gpsStatus.setText("要俾定位權限先讀到位置同高度。");
+            gpsPermissionButton.setVisibility(View.VISIBLE);
+            gpsRows.removeAllViews();
+            gpsCopyButton.setEnabled(false);
+            gpsMapsButton.setEnabled(false);
+            return;
+        }
+        gpsPermissionButton.setVisibility(View.GONE);
+        boolean gpsOn = locationManager.isProviderEnabled(
+                LocationManager.GPS_PROVIDER);
+        if (!gpsOn && !locationManager.isProviderEnabled(
+                LocationManager.NETWORK_PROVIDER)) {
+            gpsStatus.setText("定位服務熄咗，去系統設定開返定位再入嚟。");
+        } else if (lastLocation == null) {
+            gpsStatus.setText(gpsOn
+                    ? "搜尋衛星中…去室外或者近窗位置會快啲鎖定。"
+                    : "GPS 熄咗，而家用網絡定位，高度可能冇或者唔準。");
+        }
+        if (gpsListening) {
+            renderGps();
+            return;
+        }
+        try {
+            if (gpsOn) {
+                locationManager.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER, 1000, 0,
+                        gpsListener, Looper.getMainLooper());
+            }
+            if (locationManager.isProviderEnabled(
+                    LocationManager.NETWORK_PROVIDER)) {
+                locationManager.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER, 5000, 0,
+                        gpsListener, Looper.getMainLooper());
+            }
+            locationManager.registerGnssStatusCallback(
+                    gnssCallback, mainHandler);
+            gpsListening = true;
+        } catch (SecurityException | IllegalArgumentException e) {
+            gpsStatus.setText("開唔到定位：" + e.getMessage());
+        }
+        // Seed with last known so the page is not blank while locking.
+        if (lastLocation == null) {
+            try {
+                Location seed = locationManager.getLastKnownLocation(
+                        LocationManager.GPS_PROVIDER);
+                if (seed == null) {
+                    seed = locationManager.getLastKnownLocation(
+                            LocationManager.NETWORK_PROVIDER);
+                }
+                if (seed != null) {
+                    lastLocation = seed;
+                }
+            } catch (SecurityException ignored) {
+            }
+        }
+        renderGps();
+    }
+
+    private void stopGps() {
+        if (locationManager != null && gpsListening) {
+            try {
+                locationManager.removeUpdates(gpsListener);
+                locationManager.unregisterGnssStatusCallback(gnssCallback);
+            } catch (Exception ignored) {
+            }
+        }
+        gpsListening = false;
+    }
+
+    private void renderGps() {
+        if (lastLocation == null) {
+            gpsCopyButton.setEnabled(false);
+            gpsMapsButton.setEnabled(false);
+            return;
+        }
+        Location loc = lastLocation;
+        boolean isGps = LocationManager.GPS_PROVIDER.equals(loc.getProvider());
+        long ageSec = Math.max(0,
+                (System.currentTimeMillis() - loc.getTime()) / 1000);
+        gpsStatus.setText((isGps ? "GPS 定位" : "網絡定位")
+                + (ageSec > 10 ? "（" + ageSec + " 秒前嘅位置，更新中…）" : ""));
+        gpsRows.removeAllViews();
+        addInfoRow(gpsRows, "緯度", String.format(Locale.US,
+                "%.6f° %s", Math.abs(loc.getLatitude()),
+                loc.getLatitude() >= 0 ? "N" : "S"));
+        addInfoRow(gpsRows, "經度", String.format(Locale.US,
+                "%.6f° %s", Math.abs(loc.getLongitude()),
+                loc.getLongitude() >= 0 ? "E" : "W"));
+        if (loc.hasAltitude()) {
+            String alt = String.format(Locale.US, "%.1f 米", loc.getAltitude());
+            if (loc.hasVerticalAccuracy()) {
+                alt += String.format(Locale.US, "（±%.0f 米）",
+                        loc.getVerticalAccuracyMeters());
+            }
+            addInfoRow(gpsRows, "高度（GPS 橢球高）", alt);
+        } else {
+            addInfoRow(gpsRows, "高度", "未有（等 GPS 鎖定，網絡定位通常冇高度）");
+        }
+        if (Build.VERSION.SDK_INT >= 34 && loc.hasMslAltitude()) {
+            addInfoRow(gpsRows, "海拔（平均海平面）",
+                    String.format(Locale.US, "%.1f 米",
+                            loc.getMslAltitudeMeters()));
+        }
+        if (loc.hasAccuracy()) {
+            addInfoRow(gpsRows, "水平精度",
+                    String.format(Locale.US, "±%.0f 米", loc.getAccuracy()));
+        }
+        if (gnssUsed >= 0) {
+            addInfoRow(gpsRows, "衛星",
+                    "用緊 " + gnssUsed + " / 見到 " + gnssTotal + " 顆");
+        }
+        if (loc.hasSpeed()) {
+            addInfoRow(gpsRows, "速度", String.format(Locale.US,
+                    "%.1f km/h", loc.getSpeed() * 3.6f));
+        }
+        if (loc.hasBearing()) {
+            addInfoRow(gpsRows, "方向", String.format(Locale.US,
+                    "%.0f°", loc.getBearing()));
+        }
+        addInfoRow(gpsRows, "更新時間", new SimpleDateFormat(
+                "HH:mm:ss", Locale.US).format(new Date(loc.getTime())));
+        gpsCopyButton.setEnabled(true);
+        gpsMapsButton.setEnabled(true);
+    }
+
+    private void copyGpsCoordinates() {
+        if (lastLocation == null) {
+            return;
+        }
+        ClipboardManager clipboard =
+                getSystemService(ClipboardManager.class);
+        if (clipboard == null) {
+            return;
+        }
+        String text = String.format(Locale.US, "%.6f, %.6f",
+                lastLocation.getLatitude(), lastLocation.getLongitude());
+        clipboard.setPrimaryClip(ClipData.newPlainText("coordinates", text));
+        gpsStatus.setText("已複製座標：" + text);
+    }
+
+    private void openGpsInMaps() {
+        if (lastLocation == null) {
+            return;
+        }
+        String uri = String.format(Locale.US, "geo:%.6f,%.6f?q=%.6f,%.6f",
+                lastLocation.getLatitude(), lastLocation.getLongitude(),
+                lastLocation.getLatitude(), lastLocation.getLongitude());
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(uri)));
+        } catch (Exception e) {
+            gpsStatus.setText("開唔到地圖 App。");
+        }
     }
 
     // ---------- Wi-Fi ----------
