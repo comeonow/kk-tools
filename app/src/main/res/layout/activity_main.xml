@@ -327,6 +327,35 @@
                     android:textColor="@color/md_on_surface_variant"
                     android:textSize="14sp" />
             </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/gpsToolCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:background="@drawable/bg_card_clickable"
+                android:clickable="true"
+                android:elevation="1dp"
+                android:focusable="true"
+                android:orientation="vertical"
+                android:padding="20dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="GPS 定位"
+                    android:textColor="@color/md_on_surface"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="當前位置、高度、衛星數同精度"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="14sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Tool: Bluetooth battery -->
@@ -1214,6 +1243,111 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="16dp"
                     android:text="地球磁場大約 25–65 µT。拎住手機慢慢掃，數值突然飆升即係附近有磁性物件或者金屬，可以當金屬探測玩。"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Tool: GPS -->
+        <LinearLayout
+            android:id="@+id/gpsLayout"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <Button
+                android:id="@+id/gpsBackButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@android:color/transparent"
+                android:minHeight="48dp"
+                android:paddingStart="0dp"
+                android:stateListAnimator="@null"
+                android:text="← 返回"
+                android:textAllCaps="false"
+                android:textColor="@color/md_primary"
+                android:textSize="15sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="GPS 定位"
+                android:textColor="@color/md_on_surface"
+                android:textSize="28sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="24dp"
+                android:background="@drawable/bg_card"
+                android:elevation="1dp"
+                android:orientation="vertical"
+                android:padding="20dp">
+
+                <TextView
+                    android:id="@+id/gpsStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="載入緊…"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="15sp" />
+
+                <LinearLayout
+                    android:id="@+id/gpsRows"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+                <Button
+                    android:id="@+id/gpsPermissionButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="俾定位權限"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/gpsCopyButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:enabled="false"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="複製座標"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp" />
+
+                <Button
+                    android:id="@+id/gpsMapsButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:enabled="false"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="喺地圖開啟"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:text="高度係 GPS 橢球高，同海拔（平均海平面）可以差幾十米；支援嘅機（Android 14+）會另外顯示海拔。室內收唔到衛星時會用網絡定位，冇高度。離開呢頁會即刻停止定位，唔會背景追蹤。"
                     android:textColor="@color/md_on_surface_variant"
                     android:textSize="13sp" />
             </LinearLayout>
