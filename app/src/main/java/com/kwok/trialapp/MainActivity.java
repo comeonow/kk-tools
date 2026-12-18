@@ -715,6 +715,17 @@ public class MainActivity extends Activity {
         sportFinishButton.setOnClickListener(v -> finishSport());
         sportExportGpxButton.setOnClickListener(v -> exportSport(true));
         sportExportCsvButton.setOnClickListener(v -> exportSport(false));
+        SportService.callback = new SportService.ActionCallback() {
+            @Override
+            public void onPauseResume() {
+                runOnUiThread(() -> onSportStartPause());
+            }
+
+            @Override
+            public void onFinish() {
+                runOnUiThread(() -> finishSport());
+            }
+        };
 
         initHomeToolList();
 
@@ -2037,7 +2048,13 @@ public class MainActivity extends Activity {
             sportStatus.setText("開唔到 GPS：" + e.getMessage());
             return;
         }
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
+                Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{
+                    Manifest.permission.POST_NOTIFICATIONS}, 1003);
+        }
+        SportService.start(this, sportNotificationText());
         mainHandler.removeCallbacks(sportTickRunnable);
         mainHandler.postDelayed(sportTickRunnable, 1000);
     }
@@ -2049,8 +2066,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
         }
-        getWindow().clearFlags(
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        SportService.stop(this);
         mainHandler.removeCallbacks(sportTickRunnable);
     }
 
@@ -2209,7 +2225,7 @@ public class MainActivity extends Activity {
                 sportStartButton.setText("開始新記錄");
                 break;
             default:
-                sportStatus.setText("撳開始記錄，室外 GPS 鎖定後數據最準。");
+                sportStatus.setText("撳開始記錄，室外 GPS 鎖定後數據最準。記錄中可以鎖屏。");
                 sportStartButton.setText("開始");
                 break;
         }
@@ -2220,6 +2236,16 @@ public class MainActivity extends Activity {
                 && sportState != SPORT_RECORDING);
         sportExportCsvButton.setEnabled(hasData
                 && sportState != SPORT_RECORDING);
+        if (sportState == SPORT_RECORDING) {
+            SportService.updateText(this, sportNotificationText());
+        }
+    }
+
+    private String sportNotificationText() {
+        long totalSec = sportElapsedMs() / 1000;
+        return String.format(Locale.US, "%.2f km ・ %02d:%02d:%02d",
+                sportTotalMeters / 1000.0, totalSec / 3600,
+                (totalSec % 3600) / 60, totalSec % 60);
     }
 
     private String sportFileBaseName() {

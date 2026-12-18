@@ -1548,7 +1548,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="16dp"
-                    android:text="記錄期間螢幕會保持常亮，請唔好切走或者熄屏，唔係 GPS 可能會俾系統暫停。坡度用最近約 50 米距離嘅海拔變化計；海拔係 GPS 橢球高（支援嘅機用海拔）。導出檔案存去下載資料夾嘅 kk-tools 入面。"
+                    android:text="記錄期間可以鎖屏或者切去其他 app，會繼續記錄，通知欄會顯示里程同時間，仲可以直接暫停／完成。坡度用最近約 50 米距離嘅海拔變化計；海拔係 GPS 橢球高（支援嘅機用海拔）。導出檔案存去下載資料夾嘅 kk-tools 入面。"
                     android:textColor="@color/md_on_surface_variant"
                     android:textSize="13sp" />
             </LinearLayout>
