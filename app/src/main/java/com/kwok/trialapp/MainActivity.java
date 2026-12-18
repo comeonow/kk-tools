@@ -350,12 +350,15 @@ public class MainActivity extends Activity {
     // GPS tool
     private View gpsLayout;
     private TextView gpsStatus;
+    private TextView gpsSpeedValue;
     private LinearLayout gpsRows;
     private Button gpsPermissionButton;
     private Button gpsCopyButton;
     private Button gpsMapsButton;
     private LocationManager locationManager;
     private Location lastLocation;
+    private Location prevLocationForSpeed;
+    private double gpsMaxSpeedKmh = 0;
     private boolean gpsListening = false;
     private int gnssUsed = -1;
     private int gnssTotal = -1;
@@ -619,6 +622,7 @@ public class MainActivity extends Activity {
         renderToneFrequency();
 
         gpsStatus = findViewById(R.id.gpsStatus);
+        gpsSpeedValue = findViewById(R.id.gpsSpeedValue);
         gpsRows = findViewById(R.id.gpsRows);
         gpsPermissionButton = findViewById(R.id.gpsPermissionButton);
         gpsCopyButton = findViewById(R.id.gpsCopyButton);
@@ -930,6 +934,8 @@ public class MainActivity extends Activity {
 
     private void showGpsTool() {
         currentScreen = SCREEN_GPS;
+        gpsMaxSpeedKmh = 0;
+        prevLocationForSpeed = null;
         markToolUsed(SCREEN_GPS);
         hideAllScreens();
         gpsLayout.setVisibility(View.VISIBLE);
@@ -1720,10 +1726,11 @@ public class MainActivity extends Activity {
             addInfoRow(gpsRows, "衛星",
                     "用緊 " + gnssUsed + " / 見到 " + gnssTotal + " 顆");
         }
-        if (loc.hasSpeed()) {
-            addInfoRow(gpsRows, "速度", String.format(Locale.US,
-                    "%.1f km/h", loc.getSpeed() * 3.6f));
-        }
+        double speedKmh = currentSpeedKmh(loc);
+        gpsSpeedValue.setText(String.format(Locale.US,
+                "%.1f km/h", speedKmh));
+        addInfoRow(gpsRows, "時速", String.format(Locale.US,
+                "%.1f km/h（最高 %.1f km/h）", speedKmh, gpsMaxSpeedKmh));
         if (loc.hasBearing()) {
             addInfoRow(gpsRows, "方向", String.format(Locale.US,
                     "%.0f°", loc.getBearing()));
@@ -1732,6 +1739,36 @@ public class MainActivity extends Activity {
                 "HH:mm:ss", Locale.US).format(new Date(loc.getTime())));
         gpsCopyButton.setEnabled(true);
         gpsMapsButton.setEnabled(true);
+    }
+
+    /**
+     * Speed in km/h: the provider-reported speed when there is one,
+     * otherwise derived from distance over time between fixes.
+     * Stationary / no data reads 0.0 instead of disappearing.
+     */
+    private double currentSpeedKmh(Location loc) {
+        double kmh = 0;
+        if (loc.hasSpeed()) {
+            kmh = loc.getSpeed() * 3.6;
+        } else if (prevLocationForSpeed != null) {
+            long dtMs = loc.getTime() - prevLocationForSpeed.getTime();
+            if (dtMs >= 500 && dtMs <= 10000) {
+                float dist = prevLocationForSpeed.distanceTo(loc);
+                // Ignore jitter smaller than the accuracy radius.
+                float acc = loc.hasAccuracy() ? loc.getAccuracy() : 0;
+                if (dist > Math.max(2f, acc)) {
+                    kmh = dist / (dtMs / 1000.0) * 3.6;
+                }
+            }
+        }
+        if (prevLocationForSpeed == null
+                || loc.getTime() > prevLocationForSpeed.getTime()) {
+            prevLocationForSpeed = loc;
+        }
+        if (kmh > gpsMaxSpeedKmh) {
+            gpsMaxSpeedKmh = kmh;
+        }
+        return kmh;
     }
 
     private void copyGpsCoordinates() {
