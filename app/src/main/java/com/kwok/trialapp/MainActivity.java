@@ -14,6 +14,7 @@ import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.SharedPreferences;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -55,6 +56,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -63,6 +66,7 @@ import android.view.Surface;
 import android.view.ViewGroup;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
@@ -74,6 +78,7 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -154,6 +159,11 @@ public class MainActivity extends Activity {
     private static final int SCREEN_GPS = 11;
     private static final String STATE_SCREEN = "currentScreen";
     private int currentScreen = SCREEN_HOME;
+
+    // Home list: most recently used tool first, plus search filter.
+    private EditText toolSearchInput;
+    private final List<View> toolCards = new ArrayList<>();
+    private final List<Integer> toolCardScreens = new ArrayList<>();
 
     // Wi-Fi tool
     private View wifiLayout;
@@ -621,6 +631,8 @@ public class MainActivity extends Activity {
         gpsCopyButton.setOnClickListener(v -> copyGpsCoordinates());
         gpsMapsButton.setOnClickListener(v -> openGpsInMaps());
 
+        initHomeToolList();
+
         magnetValue = findViewById(R.id.magnetValue);
         magnetStrength = findViewById(R.id.magnetStrength);
         magnetAxes = findViewById(R.id.magnetAxes);
@@ -714,11 +726,115 @@ public class MainActivity extends Activity {
     private void showHome() {
         currentScreen = SCREEN_HOME;
         hideAllScreens();
+        reorderHomeCards();
         homeLayout.setVisibility(View.VISIBLE);
+    }
+
+    // ---------- Home list: recent first + search ----------
+
+    private void initHomeToolList() {
+        int[] cardIds = {
+                R.id.bluetoothToolCard, R.id.phoneBatteryToolCard,
+                R.id.wifiToolCard, R.id.storageToolCard, R.id.levelToolCard,
+                R.id.flashlightToolCard, R.id.deviceToolCard,
+                R.id.screenTestToolCard, R.id.toneToolCard,
+                R.id.magnetToolCard, R.id.gpsToolCard};
+        int[] screens = {
+                SCREEN_BLUETOOTH, SCREEN_PHONE_BATTERY, SCREEN_WIFI,
+                SCREEN_STORAGE, SCREEN_LEVEL, SCREEN_FLASHLIGHT,
+                SCREEN_DEVICE, SCREEN_SCREEN_TEST, SCREEN_TONE,
+                SCREEN_MAGNET, SCREEN_GPS};
+        for (int i = 0; i < cardIds.length; i++) {
+            toolCards.add(findViewById(cardIds[i]));
+            toolCardScreens.add(screens[i]);
+        }
+        toolSearchInput = findViewById(R.id.toolSearchInput);
+        toolSearchInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start,
+                    int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start,
+                    int before, int count) {
+                applyToolSearchFilter();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+        reorderHomeCards();
+    }
+
+    private void markToolUsed(int screen) {
+        getSharedPreferences("tool_usage", MODE_PRIVATE).edit()
+                .putLong("screen_" + screen, System.currentTimeMillis())
+                .apply();
+    }
+
+    /**
+     * Most recently used tool on top; the rest by last-used time,
+     * never-used tools keep their original order at the bottom.
+     */
+    private void reorderHomeCards() {
+        if (toolCards.isEmpty()) {
+            return;
+        }
+        SharedPreferences prefs =
+                getSharedPreferences("tool_usage", MODE_PRIVATE);
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < toolCards.size(); i++) {
+            order.add(i);
+        }
+        Collections.sort(order, (a, b) -> {
+            long ta = prefs.getLong("screen_" + toolCardScreens.get(a), 0);
+            long tb = prefs.getLong("screen_" + toolCardScreens.get(b), 0);
+            if (ta != tb) {
+                return Long.compare(tb, ta);
+            }
+            return Integer.compare(a, b);
+        });
+        LinearLayout home = (LinearLayout) homeLayout;
+        for (View card : toolCards) {
+            home.removeView(card);
+        }
+        for (int index : order) {
+            home.addView(toolCards.get(index));
+        }
+        applyToolSearchFilter();
+    }
+
+    private void applyToolSearchFilter() {
+        if (toolSearchInput == null) {
+            return;
+        }
+        String query = toolSearchInput.getText().toString()
+                .trim().toLowerCase(Locale.ROOT);
+        for (View card : toolCards) {
+            if (query.isEmpty()) {
+                card.setVisibility(View.VISIBLE);
+                continue;
+            }
+            StringBuilder text = new StringBuilder();
+            if (card instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) card;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    View child = group.getChildAt(i);
+                    if (child instanceof TextView) {
+                        text.append(((TextView) child).getText()).append(' ');
+                    }
+                }
+            }
+            card.setVisibility(text.toString().toLowerCase(Locale.ROOT)
+                    .contains(query) ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void showBluetoothTool() {
         currentScreen = SCREEN_BLUETOOTH;
+        markToolUsed(SCREEN_BLUETOOTH);
         hideAllScreens();
         bluetoothLayout.setVisibility(View.VISIBLE);
         resetBleBatteryAttempts();
@@ -727,6 +843,7 @@ public class MainActivity extends Activity {
 
     private void showPhoneBatteryTool() {
         currentScreen = SCREEN_PHONE_BATTERY;
+        markToolUsed(SCREEN_PHONE_BATTERY);
         hideAllScreens();
         phoneBatteryLayout.setVisibility(View.VISIBLE);
         refreshPhoneBattery();
@@ -734,6 +851,7 @@ public class MainActivity extends Activity {
 
     private void showWifiTool() {
         currentScreen = SCREEN_WIFI;
+        markToolUsed(SCREEN_WIFI);
         hideAllScreens();
         wifiLayout.setVisibility(View.VISIBLE);
         registerWifiCallback();
@@ -742,6 +860,7 @@ public class MainActivity extends Activity {
 
     private void showStorageTool() {
         currentScreen = SCREEN_STORAGE;
+        markToolUsed(SCREEN_STORAGE);
         hideAllScreens();
         storageLayout.setVisibility(View.VISIBLE);
         renderStorage();
@@ -751,6 +870,7 @@ public class MainActivity extends Activity {
 
     private void showLevelTool() {
         currentScreen = SCREEN_LEVEL;
+        markToolUsed(SCREEN_LEVEL);
         hideAllScreens();
         levelLayout.setVisibility(View.VISIBLE);
         registerSensors();
@@ -760,6 +880,7 @@ public class MainActivity extends Activity {
 
     private void showFlashlightTool() {
         currentScreen = SCREEN_FLASHLIGHT;
+        markToolUsed(SCREEN_FLASHLIGHT);
         hideAllScreens();
         flashlightLayout.setVisibility(View.VISIBLE);
         registerTorchCallback();
@@ -768,6 +889,7 @@ public class MainActivity extends Activity {
 
     private void showDeviceTool() {
         currentScreen = SCREEN_DEVICE;
+        markToolUsed(SCREEN_DEVICE);
         hideAllScreens();
         deviceLayout.setVisibility(View.VISIBLE);
         renderDeviceInfo();
@@ -777,12 +899,14 @@ public class MainActivity extends Activity {
 
     private void showScreenTestTool() {
         currentScreen = SCREEN_SCREEN_TEST;
+        markToolUsed(SCREEN_SCREEN_TEST);
         hideAllScreens();
         screenTestLayout.setVisibility(View.VISIBLE);
     }
 
     private void showToneTool() {
         currentScreen = SCREEN_TONE;
+        markToolUsed(SCREEN_TONE);
         hideAllScreens();
         toneLayout.setVisibility(View.VISIBLE);
         renderToneFrequency();
@@ -791,6 +915,7 @@ public class MainActivity extends Activity {
 
     private void showMagnetTool() {
         currentScreen = SCREEN_MAGNET;
+        markToolUsed(SCREEN_MAGNET);
         hideAllScreens();
         magnetLayout.setVisibility(View.VISIBLE);
         if (magneticSensor == null) {
@@ -805,6 +930,7 @@ public class MainActivity extends Activity {
 
     private void showGpsTool() {
         currentScreen = SCREEN_GPS;
+        markToolUsed(SCREEN_GPS);
         hideAllScreens();
         gpsLayout.setVisibility(View.VISIBLE);
         startGps();
