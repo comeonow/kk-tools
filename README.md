@@ -1,6 +1,8 @@
 # kk tools
 
 一個原生 Android 工具箱 app，藍牙電量係其中一個工具，用 Java 寫，冇用任何第三方 library，畫面用 Material Design 3 設計（配色、卡片、圓角掣、ripple）。
+
+首頁工具按最近使用排序（上次用過嘅放最上），上面有搜尋框打字即時過濾。
 最低支援 Android 8.0（API 26）。
 
 ## 功能
