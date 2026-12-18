@@ -372,6 +372,35 @@
                     android:textColor="@color/md_on_surface_variant"
                     android:textSize="14sp" />
             </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/sportToolCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:background="@drawable/bg_card_clickable"
+                android:clickable="true"
+                android:elevation="1dp"
+                android:focusable="true"
+                android:orientation="vertical"
+                android:padding="20dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="運動記錄"
+                    android:textColor="@color/md_on_surface"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="海拔、坡度、配速、總里程，完成後導出 GPX / CSV"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="14sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Tool: Bluetooth battery -->
@@ -1383,6 +1412,143 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="16dp"
                     android:text="高度係 GPS 橢球高，同海拔（平均海平面）可以差幾十米；支援嘅機（Android 14+）會另外顯示海拔。室內收唔到衛星時會用網絡定位，冇高度。離開呢頁會即刻停止定位，唔會背景追蹤。"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Tool: sport record -->
+        <LinearLayout
+            android:id="@+id/sportLayout"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <Button
+                android:id="@+id/sportBackButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@android:color/transparent"
+                android:minHeight="48dp"
+                android:paddingStart="0dp"
+                android:stateListAnimator="@null"
+                android:text="← 返回"
+                android:textAllCaps="false"
+                android:textColor="@color/md_primary"
+                android:textSize="15sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="運動記錄"
+                android:textColor="@color/md_on_surface"
+                android:textSize="28sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="24dp"
+                android:background="@drawable/bg_card"
+                android:elevation="1dp"
+                android:orientation="vertical"
+                android:padding="20dp">
+
+                <TextView
+                    android:id="@+id/sportStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="撳開始記錄，室外 GPS 鎖定後數據最準。"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/sportDistance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:gravity="center"
+                    android:text="0.00 km"
+                    android:textColor="@color/md_on_surface"
+                    android:textSize="48sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="總里程"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="14sp" />
+
+                <LinearLayout
+                    android:id="@+id/sportRows"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+                <Button
+                    android:id="@+id/sportStartButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="開始"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp" />
+
+                <Button
+                    android:id="@+id/sportFinishButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:enabled="false"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="完成"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp" />
+
+                <Button
+                    android:id="@+id/sportExportGpxButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:enabled="false"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="導出 GPX"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp" />
+
+                <Button
+                    android:id="@+id/sportExportCsvButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:enabled="false"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="導出 CSV"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:text="記錄期間螢幕會保持常亮，請唔好切走或者熄屏，唔係 GPS 可能會俾系統暫停。坡度用最近約 50 米距離嘅海拔變化計；海拔係 GPS 橢球高（支援嘅機用海拔）。導出檔案存去下載資料夾嘅 kk-tools 入面。"
                     android:textColor="@color/md_on_surface_variant"
                     android:textSize="13sp" />
             </LinearLayout>
