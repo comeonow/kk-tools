@@ -1092,7 +1092,7 @@ public class MainActivity extends Activity {
         BatteryManager manager = getSystemService(BatteryManager.class);
 
         phoneBatteryRows.removeAllViews();
-        addBatteryRow("健康度", batteryHealthText(
+        addBatteryRow("健康狀態", batteryHealthText(
                 intent.getIntExtra(BatteryManager.EXTRA_HEALTH, -1)));
         int temperature = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
         addBatteryRow("溫度", temperature != Integer.MIN_VALUE
@@ -1116,6 +1116,7 @@ public class MainActivity extends Activity {
                 addBatteryRow("剩餘電量", String.format(Locale.getDefault(),
                         "%.0f mAh", chargeCounter / 1000f));
             }
+            addBatteryHealthRows(manager, percent);
             if (Build.VERSION.SDK_INT >= 28) {
                 long remainingMs = manager.computeChargeTimeRemaining();
                 if (remainingMs > 0) {
@@ -1123,6 +1124,83 @@ public class MainActivity extends Activity {
                 }
             }
         }
+    }
+
+    /**
+     * Battery health % is not exposed directly by Android, so estimate
+     * it: full-charge capacity ≈ remaining charge counter / level%,
+     * compared with the design capacity from PowerProfile. Most
+     * accurate near full charge, so the best (highest-level) estimate
+     * is remembered and shown when the battery is low.
+     */
+    private void addBatteryHealthRows(BatteryManager manager, int percent) {
+        double designMah = designCapacityMah();
+        int chargeCounter = manager.getIntProperty(
+                BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+        Double health = null;
+        double estFullMah = 0;
+        boolean fromSaved = false;
+        if (designMah > 0 && chargeCounter > 0 && percent > 0) {
+            estFullMah = chargeCounter / 1000.0 / (percent / 100.0);
+            double h = estFullMah / designMah * 100.0;
+            if (h >= 40 && h <= 115) {
+                health = h;
+                if (percent >= 85) {
+                    getSharedPreferences("battery_health", MODE_PRIVATE)
+                            .edit()
+                            .putFloat("health", (float) h)
+                            .putFloat("est_full_mah", (float) estFullMah)
+                            .putInt("at_percent", percent)
+                            .apply();
+                }
+            }
+        }
+        if ((health == null || percent < 50)) {
+            SharedPreferences prefs =
+                    getSharedPreferences("battery_health", MODE_PRIVATE);
+            float saved = prefs.getFloat("health", -1);
+            if (saved > 0) {
+                health = (double) saved;
+                estFullMah = prefs.getFloat("est_full_mah", 0);
+                fromSaved = true;
+            }
+        }
+        if (health != null) {
+            String note = fromSaved
+                    ? "（上次高電量時估算）"
+                    : (percent < 85 ? "（充到 85% 以上估算較準）" : "");
+            addBatteryRow("電池健康度（估算）", String.format(
+                    Locale.getDefault(), "%.0f%%%s", health, note));
+            if (designMah > 0 && estFullMah > 0) {
+                addBatteryRow("容量（估算滿電 / 設計）", String.format(
+                        Locale.getDefault(), "%.0f / %.0f mAh",
+                        estFullMah, designMah));
+            }
+        } else if (designMah > 0) {
+            addBatteryRow("電池健康度（估算）",
+                    "暫時估算唔到（部機冇回報剩餘電量計數）");
+            addBatteryRow("設計容量", String.format(
+                    Locale.getDefault(), "%.0f mAh", designMah));
+        } else {
+            addBatteryRow("電池健康度（估算）",
+                    "讀唔到（部機冇公開設計容量）");
+        }
+    }
+
+    /** Design battery capacity in mAh via hidden PowerProfile, or -1. */
+    private double designCapacityMah() {
+        try {
+            Class<?> clazz = Class.forName("com.android.internal.os.PowerProfile");
+            Object profile = clazz.getConstructor(Context.class)
+                    .newInstance(this);
+            Method method = clazz.getMethod("getBatteryCapacity");
+            double mah = (Double) method.invoke(profile);
+            if (mah >= 500 && mah <= 20000) {
+                return mah;
+            }
+        } catch (Exception ignored) {
+        }
+        return -1;
     }
 
     private void addBatteryRow(String label, String value) {
