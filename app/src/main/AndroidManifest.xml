@@ -25,6 +25,10 @@
         android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Built-in sport route map loads OpenStreetMap tiles
+         (user chose online OSM map 2026-12-19). Only tile images
+         are fetched; no other network use. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature
         android:name="android.hardware.wifi"
         android:required="false" />
@@ -60,17 +64,6 @@
             android:name=".SportService"
             android:exported="false"
             android:foregroundServiceType="location" />
-        <!-- Serves cached GPX route files to map/GPX apps when a
-             saved sport record is tapped. Not exported: the only
-             access is the per-URI read grant
-             (FLAG_GRANT_READ_URI_PERMISSION) handed to the chosen
-             map app, so other apps cannot guess a cache file name
-             and read a route. -->
-        <provider
-            android:name=".GpxProvider"
-            android:authorities="com.kwok.trialapp.gpx"
-            android:exported="false"
-            android:grantUriPermissions="true" />
     </application>
 
 </manifest>

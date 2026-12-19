@@ -75,6 +75,10 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -169,6 +173,7 @@ public class MainActivity extends Activity {
     private static final int SCREEN_MAGNET = 10;
     private static final int SCREEN_GPS = 11;
     private static final int SCREEN_SPORT = 12;
+    private static final int SCREEN_SPORT_MAP = 13;
     private static final String STATE_SCREEN = "currentScreen";
     private int currentScreen = SCREEN_HOME;
 
@@ -440,6 +445,10 @@ public class MainActivity extends Activity {
     private Button sportExportAllGpxButton;
     private Button sportExportAllCsvButton;
     private LinearLayout sportHistoryRows;
+    private View sportMapLayout;
+    private TextView sportMapInfo;
+    private FrameLayout sportMapContainer;
+    private WebView sportMapWebView;
     private static final int SPORT_IDLE = 0;
     private static final int SPORT_RECORDING = 1;
     private static final int SPORT_PAUSED = 2;
@@ -577,6 +586,9 @@ public class MainActivity extends Activity {
         magnetLayout = findViewById(R.id.magnetLayout);
         gpsLayout = findViewById(R.id.gpsLayout);
         sportLayout = findViewById(R.id.sportLayout);
+        sportMapLayout = findViewById(R.id.sportMapLayout);
+        sportMapInfo = findViewById(R.id.sportMapInfo);
+        sportMapContainer = findViewById(R.id.sportMapContainer);
         findViewById(R.id.bluetoothToolCard).setOnClickListener(v -> showBluetoothTool());
         findViewById(R.id.phoneBatteryToolCard).setOnClickListener(v -> showPhoneBatteryTool());
         findViewById(R.id.wifiToolCard).setOnClickListener(v -> showWifiTool());
@@ -601,6 +613,8 @@ public class MainActivity extends Activity {
         findViewById(R.id.magnetBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.gpsBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.sportBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.sportMapBackButton).setOnClickListener(
+                v -> showSportTool());
 
         wifiStatus = findViewById(R.id.wifiStatus);
         wifiRows = findViewById(R.id.wifiRows);
@@ -820,6 +834,9 @@ public class MainActivity extends Activity {
                     showGpsTool();
                     break;
                 case SCREEN_SPORT:
+                case SCREEN_SPORT_MAP:
+                    // Map needs a record context; after recreation
+                    // land back on the sport page list.
                     showSportTool();
                     break;
                 default:
@@ -867,6 +884,8 @@ public class MainActivity extends Activity {
         magnetLayout.setVisibility(View.GONE);
         gpsLayout.setVisibility(View.GONE);
         sportLayout.setVisibility(View.GONE);
+        sportMapLayout.setVisibility(View.GONE);
+        destroySportMapWebView();
     }
 
     private void showHome() {
@@ -1097,6 +1116,8 @@ public class MainActivity extends Activity {
     public void onBackPressed() {
         if (colorTestOverlay != null) {
             exitColorTest();
+        } else if (currentScreen == SCREEN_SPORT_MAP) {
+            showSportTool();
         } else if (currentScreen != SCREEN_HOME) {
             showHome();
         } else {
@@ -1216,6 +1237,7 @@ public class MainActivity extends Activity {
                 || sportState == SPORT_FINISHED) {
             persistSportMeta();
         }
+        destroySportMapWebView();
         SportService.stop(this);
         if (SportService.callback == sportCallback) {
             SportService.callback = null;
@@ -2408,8 +2430,9 @@ public class MainActivity extends Activity {
                             LinearLayout.LayoutParams.WRAP_CONTENT);
             labelParams.topMargin = dp(12);
             label.setLayoutParams(labelParams);
-            // Tap the record itself: open the route in a map/GPX
-            // app. Export/delete stay on their own buttons below.
+            // Tap the record itself: open the route on the
+            // built-in OSM map. Export/delete stay on their own
+            // buttons below.
             label.setClickable(true);
             label.setOnClickListener(
                     v -> openSportRecordRoute(record));
@@ -3265,53 +3288,280 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Tap a saved record: hand its GPX to a map/GPX app to show the
-     * route. Served from cache via GpxProvider so no export file is
-     * left behind. Note Google Maps itself generally does not render
-     * GPX routes from VIEW intents; this needs an installed app that
-     * handles GPX (Google Earth, OsmAnd, GPX viewers...).
+     * Tap a saved record: show its route on the built-in
+     * OpenStreetMap map (WebView + self-contained slippy-map JS,
+     * tiles from tile.openstreetmap.org). No external map app and
+     * no GPX hand-off needed; the only network traffic is OSM tile
+     * images. Coordinates are injected as a literal JSON array of
+     * validated numbers; there is no JS bridge into the app.
      */
     private void openSportRecordRoute(SportRecord record) {
         SportPointData data = loadSportRecordPoints(record);
-        if (data == null) {
+        if (data == null || data.points.isEmpty()) {
             sportStatusOverride = "讀唔到呢段記錄嘅數據，開唔到路線。";
             renderSport();
             return;
         }
-        try {
-            File dir = new File(getCacheDir(), "gpx");
-            if (!dir.exists()) {
-                dir.mkdirs();
-            }
-            // Include the record id (start ms): the base name only
-            // has second precision, so two records started in the
-            // same second would collide in the cache.
-            String name = sportFileBaseName(record.id)
-                    + "-" + record.id + ".gpx";
-            File file = new File(dir, name);
-            try (OutputStream out = new FileOutputStream(file)) {
-                out.write(buildGpx(data.points, data.segments,
-                        data.altitudes)
-                        .getBytes(StandardCharsets.UTF_8));
-            }
-            Uri uri = new Uri.Builder()
-                    .scheme("content")
-                    .authority(GpxProvider.AUTHORITY)
-                    .appendPath(name)
-                    .build();
-            Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(uri, "application/gpx+xml");
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(intent);
-        } catch (android.content.ActivityNotFoundException e) {
-            sportStatusOverride = "未有可以開啟 GPX 路線嘅地圖 app，"
-                    + "可以先導出 GPX 再用其他 app 開。";
+        String segmentsJson = buildRouteSegmentsJson(data);
+        if (segmentsJson == null) {
+            sportStatusOverride = "呢段記錄冇有效座標，開唔到路線。";
             renderSport();
-        } catch (Exception e) {
-            sportStatusOverride = "開唔到路線：" + e.getMessage()
-                    + "。可以先導出 GPX 再用其他 app 開。";
-            renderSport();
+            return;
         }
+        currentScreen = SCREEN_SPORT_MAP;
+        hideAllScreens();
+        sportMapLayout.setVisibility(View.VISIBLE);
+        sportMapInfo.setText(sportRecordLabel(record)
+                + "\n綠點係起點，紅點係終點；可以拖動同雙指縮放。");
+        WebView webView = new WebView(this);
+        sportMapWebView = webView;
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(false);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(
+                WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setUserAgentString(settings.getUserAgentString()
+                + " kk-tools/1.26 (Android)");
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(
+                    WebView view, WebResourceRequest request) {
+                // The map page never navigates anywhere; tile
+                // images are subresource loads, not navigations.
+                return true;
+            }
+        });
+        // Parent is a ScrollView: keep map drags/pinches for the map.
+        webView.setOnTouchListener((v, event) -> {
+            v.getParent().requestDisallowInterceptTouchEvent(true);
+            return false;
+        });
+        sportMapContainer.removeAllViews();
+        sportMapContainer.addView(webView,
+                new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT));
+        webView.loadDataWithBaseURL("https://tile.openstreetmap.org/",
+                buildSportMapHtml(segmentsJson), "text/html",
+                "UTF-8", null);
+    }
+
+    private void destroySportMapWebView() {
+        if (sportMapWebView != null) {
+            sportMapContainer.removeView(sportMapWebView);
+            sportMapWebView.stopLoading();
+            sportMapWebView.destroy();
+            sportMapWebView = null;
+        }
+    }
+
+    /**
+     * Route as JSON: array of segments, each an array of
+     * [lat, lon] pairs. Only finite, in-range numbers are emitted,
+     * so the literal is safe to embed in the page. Long routes are
+     * decimated to ~2000 display points (segment endpoints kept).
+     */
+    private String buildRouteSegmentsJson(SportPointData data) {
+        int total = data.points.size();
+        int step = total > 2000 ? (total + 1999) / 2000 : 1;
+        StringBuilder sb = new StringBuilder("[");
+        boolean firstSegment = true;
+        boolean anyPoint = false;
+        int i = 0;
+        while (i < total) {
+            int segment = data.segments.get(i);
+            StringBuilder seg = new StringBuilder("[");
+            boolean firstPoint = true;
+            int segStart = i;
+            while (i < total && data.segments.get(i) == segment) {
+                boolean keep = (i - segStart) % step == 0
+                        || i + 1 >= total
+                        || data.segments.get(i + 1) != segment;
+                if (keep) {
+                    Location loc = data.points.get(i);
+                    double lat = loc.getLatitude();
+                    double lon = loc.getLongitude();
+                    if (Double.isFinite(lat) && Double.isFinite(lon)
+                            && lat >= -90 && lat <= 90
+                            && lon >= -180 && lon <= 180) {
+                        if (!firstPoint) {
+                            seg.append(',');
+                        }
+                        seg.append('[')
+                                .append(String.format(Locale.US,
+                                        "%.7f,%.7f", lat, lon))
+                                .append(']');
+                        firstPoint = false;
+                        anyPoint = true;
+                    }
+                }
+                i++;
+            }
+            if (!firstPoint) {
+                if (!firstSegment) {
+                    sb.append(',');
+                }
+                sb.append(seg).append(']');
+                firstSegment = false;
+            }
+        }
+        sb.append(']');
+        return anyPoint ? sb.toString() : null;
+    }
+
+    /**
+     * Self-contained slippy map: OSM raster tiles + canvas route
+     * overlay, drag pan, pinch/buttons/wheel zoom, fit-to-route.
+     * Web Mercator: normalized x=(lon+180)/360,
+     * y=(1-ln(tan(lat)+sec(lat))/pi)/2; world pixel size at zoom z
+     * is 256*2^z. Tiles use integer zoom round(z) scaled by
+     * 2^(z-round(z)) so pinch zoom is smooth.
+     */
+    private String buildSportMapHtml(String segmentsJson) {
+        return "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,"
+                + "initial-scale=1,maximum-scale=1,user-scalable=no'>"
+                + "<style>"
+                + "html,body{margin:0;padding:0;height:100%;"
+                + "background:#202124;overflow:hidden;"
+                + "font-family:sans-serif;-webkit-user-select:none}"
+                + "#map{position:absolute;inset:0;touch-action:none}"
+                + "#tiles{position:absolute;inset:0}"
+                + "#tiles img{position:absolute;width:256px;height:256px}"
+                + "#route{position:absolute;inset:0}"
+                + "#attr{position:absolute;right:4px;bottom:4px;"
+                + "background:rgba(255,255,255,.75);color:#333;"
+                + "font-size:11px;padding:2px 6px;border-radius:4px}"
+                + "#note{position:absolute;left:8px;right:8px;top:8px;"
+                + "background:rgba(0,0,0,.7);color:#fff;font-size:13px;"
+                + "padding:8px;border-radius:8px;display:none}"
+                + ".zbtn{position:absolute;right:10px;width:44px;"
+                + "height:44px;font-size:24px;border:none;"
+                + "border-radius:8px;background:rgba(255,255,255,.9);"
+                + "color:#222}"
+                + "#zin{top:10px}#zout{top:62px}"
+                + "</style></head><body>"
+                + "<div id='map'><div id='tiles'></div>"
+                + "<canvas id='route'></canvas></div>"
+                + "<button class='zbtn' id='zin'>+</button>"
+                + "<button class='zbtn' id='zout'>−</button>"
+                + "<div id='note'>地圖圖磚載入唔到，檢查網絡；"
+                + "路線照樣顯示。</div>"
+                + "<div id='attr'>© OpenStreetMap contributors</div>"
+                + "<script>"
+                + "var SEG=" + segmentsJson + ";"
+                + "var map=document.getElementById('map'),"
+                + "tiles=document.getElementById('tiles'),"
+                + "cv=document.getElementById('route'),"
+                + "ctx=cv.getContext('2d');"
+                + "function proj(lat,lon){var s=Math.sin("
+                + "Math.max(-85.0511,Math.min(85.0511,lat))"
+                + "*Math.PI/180);return[(lon+180)/360,"
+                + "0.5-Math.log((1+s)/(1-s))/(4*Math.PI)];}"
+                + "var pts=SEG.map(function(seg){return seg.map("
+                + "function(p){return proj(p[0],p[1]);});});"
+                + "var cx=0.5,cy=0.5,zoom=15,tileErr=0,tileOk=0;"
+                + "function fit(){var w=map.clientWidth,"
+                + "h=map.clientHeight;if(!w||!h)return;"
+                + "var minx=1,miny=1,maxx=0,maxy=0,n=0;"
+                + "pts.forEach(function(seg){seg.forEach(function(p){"
+                + "minx=Math.min(minx,p[0]);maxx=Math.max(maxx,p[0]);"
+                + "miny=Math.min(miny,p[1]);maxy=Math.max(maxy,p[1]);"
+                + "n++;});});"
+                + "cx=(minx+maxx)/2;cy=(miny+maxy)/2;"
+                + "var dx=maxx-minx,dy=maxy-miny;"
+                + "if(n<2||(dx===0&&dy===0)){zoom=16;return;}"
+                + "var zx=dx>0?Math.log2(w*0.85/(256*dx)):19;"
+                + "var zy=dy>0?Math.log2(h*0.85/(256*dy)):19;"
+                + "zoom=Math.max(3,Math.min(18,Math.min(zx,zy)));}"
+                + "function draw(){var w=map.clientWidth,"
+                + "h=map.clientHeight;if(!w||!h)return;"
+                + "var tz=Math.max(0,Math.min(19,Math.round(zoom)));"
+                + "var scale=Math.pow(2,zoom-tz),ts=256*scale;"
+                + "var world=256*Math.pow(2,tz);"
+                + "var ox=w/2-cx*world*scale,oy=h/2-cy*world*scale;"
+                + "var x0=Math.floor(-ox/ts),x1=Math.floor((w-ox)/ts),"
+                + "y0=Math.floor(-oy/ts),y1=Math.floor((h-oy)/ts);"
+                + "var maxT=Math.pow(2,tz),html='';"
+                + "for(var tx=x0;tx<=x1;tx++)for(var ty=y0;ty<=y1;ty++){"
+                + "if(ty<0||ty>=maxT)continue;"
+                + "var wx=((tx%maxT)+maxT)%maxT;"
+                + "html+=\"<img draggable='false' src='https://"
+                + "tile.openstreetmap.org/\"+tz+\"/\"+wx+\"/\"+ty"
+                + "+\".png' style='left:\"+(ox+tx*ts)+\"px;top:\""
+                + "+(oy+ty*ts)+\"px;width:\"+(ts+1)+\"px;height:\""
+                + "+(ts+1)+\"px' onerror='tileFail()' "
+                + "onload='tileGood()'>\";}"
+                + "tiles.innerHTML=html;"
+                + "var dpr=window.devicePixelRatio||1;"
+                + "cv.width=w*dpr;cv.height=h*dpr;"
+                + "cv.style.width=w+'px';cv.style.height=h+'px';"
+                + "ctx.setTransform(dpr,0,0,dpr,0,0);"
+                + "ctx.clearRect(0,0,w,h);"
+                + "function px(p){return[ox+p[0]*world*scale,"
+                + "oy+p[1]*world*scale];}"
+                + "ctx.lineJoin='round';ctx.lineCap='round';"
+                + "pts.forEach(function(seg){if(seg.length<2)return;"
+                + "ctx.beginPath();seg.forEach(function(p,i){"
+                + "var q=px(p);if(i===0)ctx.moveTo(q[0],q[1]);"
+                + "else ctx.lineTo(q[0],q[1]);});"
+                + "ctx.strokeStyle='rgba(255,255,255,0.9)';"
+                + "ctx.lineWidth=7;ctx.stroke();"
+                + "ctx.strokeStyle='#e53935';ctx.lineWidth=4;"
+                + "ctx.stroke();});"
+                + "function marker(p,color){var q=px(p);"
+                + "ctx.beginPath();ctx.arc(q[0],q[1],8,0,7);"
+                + "ctx.fillStyle=color;ctx.fill();"
+                + "ctx.lineWidth=3;ctx.strokeStyle='#fff';"
+                + "ctx.stroke();}"
+                + "var first=pts[0][0],"
+                + "lastSeg=pts[pts.length-1],"
+                + "last=lastSeg[lastSeg.length-1];"
+                + "marker(first,'#2e7d32');marker(last,'#c62828');}"
+                + "function tileFail(){tileErr++;"
+                + "if(tileErr>2&&tileOk===0)"
+                + "document.getElementById('note').style.display="
+                + "'block';}"
+                + "function tileGood(){tileOk++;"
+                + "document.getElementById('note').style.display="
+                + "'none';}"
+                + "var pointers={},lastPinch=0;"
+                + "map.addEventListener('pointerdown',function(e){"
+                + "pointers[e.pointerId]=[e.clientX,e.clientY];"
+                + "map.setPointerCapture(e.pointerId);});"
+                + "map.addEventListener('pointermove',function(e){"
+                + "if(!pointers[e.pointerId])return;"
+                + "var ids=Object.keys(pointers);"
+                + "if(ids.length===1){var p=pointers[e.pointerId];"
+                + "var world=256*Math.pow(2,zoom);"
+                + "cx-=(e.clientX-p[0])/world;"
+                + "cy-=(e.clientY-p[1])/world;"
+                + "pointers[e.pointerId]=[e.clientX,e.clientY];"
+                + "draw();}"
+                + "else if(ids.length===2){"
+                + "pointers[e.pointerId]=[e.clientX,e.clientY];"
+                + "var a=pointers[ids[0]],b=pointers[ids[1]];"
+                + "var d=Math.hypot(a[0]-b[0],a[1]-b[1]);"
+                + "if(lastPinch>0&&d>0){zoom=Math.max(3,Math.min(19,"
+                + "zoom+Math.log2(d/lastPinch)));draw();}"
+                + "lastPinch=d;}});"
+                + "function up(e){delete pointers[e.pointerId];"
+                + "if(Object.keys(pointers).length<2)lastPinch=0;}"
+                + "map.addEventListener('pointerup',up);"
+                + "map.addEventListener('pointercancel',up);"
+                + "map.addEventListener('wheel',function(e){"
+                + "e.preventDefault();zoom=Math.max(3,Math.min(19,"
+                + "zoom+(e.deltaY<0?0.5:-0.5)));draw();},"
+                + "{passive:false});"
+                + "document.getElementById('zin').onclick=function(){"
+                + "zoom=Math.min(19,zoom+1);draw();};"
+                + "document.getElementById('zout').onclick=function(){"
+                + "zoom=Math.max(3,zoom-1);draw();};"
+                + "window.addEventListener('resize',draw);"
+                + "fit();draw();"
+                + "</script></body></html>";
     }
 
     private String buildGpx(List<Location> points,
