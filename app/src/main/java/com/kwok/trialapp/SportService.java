@@ -147,7 +147,9 @@ public class SportService extends Service {
     }
 
     private void releaseWakeLock() {
-        releaseWakeLock();
+        if (wakeLock != null && wakeLock.isHeld()) {
+            wakeLock.release();
+        }
     }
 
     private void showNotification() {
