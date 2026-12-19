@@ -44,6 +44,7 @@ public class SportService extends Service {
 
     private PowerManager.WakeLock wakeLock;
     private String currentText = "記錄中";
+    private boolean paused;
 
     public static void start(Context context, String text) {
         Intent intent = new Intent(context, SportService.class);
@@ -57,8 +58,22 @@ public class SportService extends Service {
     }
 
     public static void updateText(Context context, String text) {
+        updateText(context, text, false);
+    }
+
+    public static void updateText(Context context, String text,
+                                  boolean paused) {
         if (instance != null) {
             instance.currentText = text;
+            instance.paused = paused;
+            // Wake lock only while actually recording: release it for
+            // the whole pause, reacquire on resume (also re-arms the
+            // 6h cap on long recordings via periodic updates).
+            if (paused) {
+                instance.releaseWakeLock();
+            } else {
+                instance.acquireWakeLock();
+            }
             instance.showNotification();
         }
     }
@@ -86,20 +101,27 @@ public class SportService extends Service {
             wakeLock = power.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK, "kktools:sport");
             wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
         }
+        acquireWakeLock();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null ? intent.getAction() : null;
+        if (intent == null) {
+            // Restarted by the system after process death: the recording
+            // engine lived in MainActivity and is gone, so do not linger
+            // as a zombie notification holding a wake lock.
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        String action = intent.getAction();
         if (ACTION_PAUSE.equals(action)) {
             if (callback != null) {
                 callback.onPauseResume();
             } else {
                 stopSelf();
             }
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
         if (ACTION_FINISH.equals(action)) {
             if (callback != null) {
@@ -107,13 +129,25 @@ public class SportService extends Service {
             } else {
                 stopSelf();
             }
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
-        if (intent != null && intent.hasExtra(EXTRA_TEXT)) {
+        paused = false;
+        acquireWakeLock();
+        if (intent.hasExtra(EXTRA_TEXT)) {
             currentText = intent.getStringExtra(EXTRA_TEXT);
         }
         showNotification();
-        return START_STICKY;
+        return START_NOT_STICKY;
+    }
+
+    private void acquireWakeLock() {
+        if (wakeLock != null && !wakeLock.isHeld()) {
+            wakeLock.acquire(6 * 60 * 60 * 1000L); // 6h backstop
+        }
+    }
+
+    private void releaseWakeLock() {
+        releaseWakeLock();
     }
 
     private void showNotification() {
@@ -133,14 +167,14 @@ public class SportService extends Service {
                         | PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(
                 this, CHANNEL_ID)
-                .setContentTitle("運動記錄進行中")
+                .setContentTitle(paused ? "運動記錄已暫停" : "運動記錄進行中")
                 .setContentText(currentText)
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setContentIntent(openIntent)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .addAction(new Notification.Action.Builder(
-                        null, "暫停/繼續", pauseIntent).build())
+                        null, paused ? "繼續" : "暫停", pauseIntent).build())
                 .addAction(new Notification.Action.Builder(
                         null, "完成", finishIntent).build())
                 .build();
@@ -163,9 +197,7 @@ public class SportService extends Service {
         if (instance == this) {
             instance = null;
         }
-        if (wakeLock != null && wakeLock.isHeld()) {
-            wakeLock.release();
-        }
+        releaseWakeLock();
         super.onDestroy();
     }
 

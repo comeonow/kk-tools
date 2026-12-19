@@ -3,6 +3,7 @@ package com.kwok.trialapp;
 import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -75,8 +76,11 @@ import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Method;
@@ -440,6 +444,10 @@ public class MainActivity extends Activity {
     private int sportState = SPORT_IDLE;
     private final List<Location> sportPoints = new ArrayList<>();
     private final List<Double> sportPointDistances = new ArrayList<>();
+    private final List<Integer> sportPointSegments = new ArrayList<>();
+    private final List<Double> sportPointAltitudes = new ArrayList<>();
+    private final List<Double> sportPointSmoothedAltitudes =
+            new ArrayList<>();
     private double sportTotalMeters = 0;
     private long sportElapsedBaseMs = 0;
     private long sportSegmentStartMs = 0;
@@ -447,6 +455,17 @@ public class MainActivity extends Activity {
     private double sportAscentMeters = 0;
     private double sportDescentMeters = 0;
     private double sportLastAltitudeForGain = Double.NaN;
+    private int sportSegmentId = 1;
+    private boolean sportNeedSegmentBreak = false;
+    private Boolean sportAltitudeUseMsl = null;
+    private boolean sportExported = false;
+    private long sportSessionStartWallMs = 0;
+    private boolean sportPendingStart = false;
+    private boolean sportPendingResume = false;
+    private String sportStatusOverride = null;
+    private long sportLastNotificationMs = 0;
+    private long sportLastPersistMs = 0;
+    private SportService.ActionCallback sportCallback;
     private final Runnable sportTickRunnable = new Runnable() {
         @Override
         public void run() {
@@ -466,13 +485,25 @@ public class MainActivity extends Activity {
 
         @Override
         public void onProviderEnabled(String provider) {
+            if (LocationManager.GPS_PROVIDER.equals(provider)
+                    && sportState == SPORT_RECORDING
+                    && sportStatusOverride != null
+                    && sportStatusOverride.startsWith("GPS")) {
+                sportStatusOverride = null;
+                if (currentScreen == SCREEN_SPORT) {
+                    renderSport();
+                }
+            }
         }
 
         @Override
         public void onProviderDisabled(String provider) {
-            if (currentScreen == SCREEN_SPORT
+            if (LocationManager.GPS_PROVIDER.equals(provider)
                     && sportState == SPORT_RECORDING) {
-                sportStatus.setText("GPS 熄咗，記錄暫停更新，開返定位會自動繼續。");
+                sportStatusOverride = "GPS 熄咗，記錄暫停更新，開返定位會自動繼續。";
+                if (currentScreen == SCREEN_SPORT) {
+                    renderSport();
+                }
             }
         }
 
@@ -715,10 +746,10 @@ public class MainActivity extends Activity {
         sportFinishButton.setOnClickListener(v -> finishSport());
         sportExportGpxButton.setOnClickListener(v -> exportSport(true));
         sportExportCsvButton.setOnClickListener(v -> exportSport(false));
-        SportService.callback = new SportService.ActionCallback() {
+        sportCallback = new SportService.ActionCallback() {
             @Override
             public void onPauseResume() {
-                runOnUiThread(() -> onSportStartPause());
+                runOnUiThread(() -> onSportNotificationPauseResume());
             }
 
             @Override
@@ -726,6 +757,8 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> finishSport());
             }
         };
+        SportService.callback = sportCallback;
+        restoreSportSession();
 
         initHomeToolList();
 
@@ -1147,6 +1180,32 @@ public class MainActivity extends Activity {
         unregisterMagnet();
         stopTone();
         exitColorTest();
+        // Sport: never leave an orphaned recording running on a dead
+        // Activity. Freeze a live recording as paused and persist it;
+        // relaunch restores it for resume/export. (Process death
+        // without onDestroy is covered by the persisted session,
+        // which auto-resumes on relaunch.)
+        mainHandler.removeCallbacks(sportTickRunnable);
+        if (locationManager != null) {
+            try {
+                locationManager.removeUpdates(sportListener);
+            } catch (Exception ignored) {
+            }
+        }
+        if (sportState == SPORT_RECORDING) {
+            sportElapsedBaseMs += SystemClock.elapsedRealtime()
+                    - sportSegmentStartMs;
+            sportState = SPORT_PAUSED;
+            sportNeedSegmentBreak = true;
+        }
+        if (sportState == SPORT_PAUSED
+                || sportState == SPORT_FINISHED) {
+            persistSportMeta();
+        }
+        SportService.stop(this);
+        if (SportService.callback == sportCallback) {
+            SportService.callback = null;
+        }
         super.onDestroy();
     }
 
@@ -1412,10 +1471,10 @@ public class MainActivity extends Activity {
                 renderWifi();
             } else if (currentScreen == SCREEN_GPS) {
                 startGps();
-            } else if (currentScreen == SCREEN_SPORT
-                    && sportState == SPORT_RECORDING) {
-                startSportUpdates();
             }
+            // Sport start/resume waits on this result regardless of
+            // which screen is showing now.
+            onSportPermissionResult();
         }
     }
 
@@ -1987,50 +2046,333 @@ public class MainActivity extends Activity {
 
 
     // ---------- Sport record ----------
+    //
+    // Session persistence: sport_session.meta (small state file,
+    // rewritten on state changes / periodically while recording) plus
+    // sport_points.csv (one appended line per accepted point) in the
+    // app-private files dir. This lets a recording survive process
+    // death, swipe-away, crash and Activity recreation; on relaunch a
+    // recording session auto-resumes (with a segment break), a paused
+    // or finished session is restored as-is for resume/export.
+
+    private File sportMetaFile() {
+        return new File(getFilesDir(), "sport_session.meta");
+    }
+
+    private File sportPointsFile() {
+        return new File(getFilesDir(), "sport_points.csv");
+    }
+
+    private void persistSportMeta() {
+        if (sportState == SPORT_IDLE && sportPoints.isEmpty()) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("v1\n");
+        sb.append(sportState).append('\n');
+        sb.append(sportElapsedMs()).append('\n'); // elapsed at save
+        sb.append(sportSessionStartWallMs).append('\n');
+        sb.append(sportTotalMeters).append('\n');
+        sb.append(sportAscentMeters).append('\n');
+        sb.append(sportDescentMeters).append('\n');
+        sb.append(sportSmoothedAltitude).append('\n');
+        sb.append(sportLastAltitudeForGain).append('\n');
+        sb.append(sportSegmentId).append('\n');
+        sb.append(sportNeedSegmentBreak ? 1 : 0).append('\n');
+        sb.append(sportAltitudeUseMsl == null ? -1
+                : (sportAltitudeUseMsl ? 1 : 0)).append('\n');
+        sb.append(sportExported ? 1 : 0).append('\n');
+        sb.append(sportPoints.size()).append('\n');
+        File tmp = new File(getFilesDir(), "sport_session.meta.tmp");
+        try (OutputStream out = new FileOutputStream(tmp)) {
+            out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return;
+        }
+        // renameTo is atomic on the same filesystem; fall back to a
+        // direct write if it fails for any reason.
+        if (!tmp.renameTo(sportMetaFile())) {
+            try (OutputStream out = new FileOutputStream(sportMetaFile())) {
+                out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+            } catch (Exception ignored) {
+            }
+            tmp.delete();
+        }
+        sportLastPersistMs = SystemClock.elapsedRealtime();
+    }
+
+    private void appendSportPointToFile(Location loc, double alt,
+                                        double cumDist, int segment,
+                                        double smoothedAlt) {
+        String line = String.format(Locale.US,
+                "%d,%.7f,%.7f,%s,%s,%.1f,%d,%s\n",
+                loc.getTime(), loc.getLatitude(), loc.getLongitude(),
+                Double.isNaN(alt) ? "" : String.format(Locale.US, "%.2f", alt),
+                loc.hasSpeed()
+                        ? String.format(Locale.US, "%.2f", loc.getSpeed()) : "",
+                cumDist, segment,
+                Double.isNaN(smoothedAlt) ? ""
+                        : String.format(Locale.US, "%.2f", smoothedAlt));
+        try (OutputStream out = new FileOutputStream(sportPointsFile(), true)) {
+            out.write(line.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void clearSportFiles() {
+        sportMetaFile().delete();
+        sportPointsFile().delete();
+    }
+
+    /** Restore a persisted session, if any. Called once from onCreate. */
+    private void restoreSportSession() {
+        File meta = sportMetaFile();
+        if (!meta.exists()) {
+            return;
+        }
+        try {
+            List<String> lines = new ArrayList<>();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(meta),
+                            StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    lines.add(line.trim());
+                }
+            }
+            if (lines.size() < 14 || !"v1".equals(lines.get(0))) {
+                return;
+            }
+            int state = Integer.parseInt(lines.get(1));
+            long elapsedAtSave = Long.parseLong(lines.get(2));
+            sportSessionStartWallMs = Long.parseLong(lines.get(3));
+            sportTotalMeters = Double.parseDouble(lines.get(4));
+            sportAscentMeters = Double.parseDouble(lines.get(5));
+            sportDescentMeters = Double.parseDouble(lines.get(6));
+            sportSmoothedAltitude = Double.parseDouble(lines.get(7));
+            sportLastAltitudeForGain = Double.parseDouble(lines.get(8));
+            sportSegmentId = Integer.parseInt(lines.get(9));
+            sportNeedSegmentBreak = "1".equals(lines.get(10));
+            int msl = Integer.parseInt(lines.get(11));
+            sportAltitudeUseMsl = msl < 0 ? null : msl == 1;
+            sportExported = "1".equals(lines.get(12));
+            int metaPointCount = Integer.parseInt(lines.get(13));
+
+            File pointsFile = sportPointsFile();
+            if (pointsFile.exists()) {
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(new FileInputStream(pointsFile),
+                                StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null
+                            && sportPoints.size() < metaPointCount) {
+                        String[] f = line.split(",", -1);
+                        if (f.length < 8) {
+                            continue;
+                        }
+                        Location loc = new Location(
+                                LocationManager.GPS_PROVIDER);
+                        loc.setTime(Long.parseLong(f[0]));
+                        loc.setLatitude(Double.parseDouble(f[1]));
+                        loc.setLongitude(Double.parseDouble(f[2]));
+                        double alt = f[3].isEmpty() ? Double.NaN
+                                : Double.parseDouble(f[3]);
+                        if (!Double.isNaN(alt)) {
+                            loc.setAltitude(alt);
+                        }
+                        if (!f[4].isEmpty()) {
+                            loc.setSpeed(Float.parseFloat(f[4]));
+                        }
+                        sportPoints.add(loc);
+                        sportPointAltitudes.add(alt);
+                        sportPointDistances.add(Double.parseDouble(f[5]));
+                        sportPointSegments.add(Integer.parseInt(f[6]));
+                        sportPointSmoothedAltitudes.add(f[7].isEmpty()
+                                ? Double.NaN : Double.parseDouble(f[7]));
+                    }
+                }
+            }
+            if (!sportPointDistances.isEmpty()) {
+                sportTotalMeters = sportPointDistances.get(
+                        sportPointDistances.size() - 1);
+            }
+            // Freeze elapsed at the last save; time while the process
+            // was dead is not counted as exercise time.
+            sportElapsedBaseMs = elapsedAtSave;
+            sportSegmentStartMs = SystemClock.elapsedRealtime();
+            if (state == SPORT_RECORDING) {
+                // Process died mid-recording: resume automatically if
+                // we still have permission, else park as paused.
+                sportNeedSegmentBreak = true;
+                if (hasLocationPermission()) {
+                    sportState = SPORT_RECORDING;
+                    sportStatusOverride = "已恢復記錄（中斷期間冇記錄，"
+                            + "新一段重新開始計）。";
+                    startSportUpdates();
+                } else {
+                    sportState = SPORT_PAUSED;
+                    sportStatusOverride = "已恢復記錄，但定位權限冇咗，"
+                            + "俾返權限再撳繼續。";
+                }
+            } else if (state == SPORT_PAUSED || state == SPORT_FINISHED) {
+                sportState = state;
+                sportStatusOverride = state == SPORT_PAUSED
+                        ? "已恢復未完成嘅記錄，撳繼續或者完成。"
+                        : "已恢復完成嘅記錄，可以導出。";
+            } else {
+                sportState = SPORT_IDLE;
+            }
+            persistSportMeta();
+        } catch (Exception e) {
+            // Corrupt session file: start clean rather than crash.
+            resetSportData();
+            sportState = SPORT_IDLE;
+            clearSportFiles();
+        }
+    }
 
     private void onSportStartPause() {
         if (sportState == SPORT_IDLE || sportState == SPORT_FINISHED) {
-            if (!hasLocationPermission()) {
-                sportStatus.setText("要俾定位權限先記錄到。");
-                requestPermissions(new String[]{
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION},
-                        REQ_LOCATION);
-                // Start anyway once granted via permission callback only
-                // if recording; simpler: mark recording and let the
-                // callback start updates.
-                sportState = SPORT_RECORDING;
-                resetSportData();
-                sportSegmentStartMs = SystemClock.elapsedRealtime();
-                renderSport();
+            // Starting over discards the previous session; confirm
+            // first if it was never exported.
+            if (!sportPoints.isEmpty() && !sportExported) {
+                new AlertDialog.Builder(this)
+                        .setTitle("開始新記錄？")
+                        .setMessage("上一段記錄未導出，開始新記錄會清走佢，"
+                                + "冇得復原。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("清走並開始",
+                                (dialog, which) -> requestSportStart())
+                        .show();
                 return;
             }
-            resetSportData();
-            sportState = SPORT_RECORDING;
-            sportSegmentStartMs = SystemClock.elapsedRealtime();
-            startSportUpdates();
+            requestSportStart();
         } else if (sportState == SPORT_RECORDING) {
-            sportElapsedBaseMs += SystemClock.elapsedRealtime()
-                    - sportSegmentStartMs;
-            sportState = SPORT_PAUSED;
-            stopSportUpdates();
+            pauseSport();
         } else if (sportState == SPORT_PAUSED) {
-            sportState = SPORT_RECORDING;
-            sportSegmentStartMs = SystemClock.elapsedRealtime();
-            startSportUpdates();
+            requestSportResume();
         }
+    }
+
+    /** Notification pause/resume: only valid while recording/paused. */
+    private void onSportNotificationPauseResume() {
+        if (sportState == SPORT_RECORDING) {
+            pauseSport();
+        } else if (sportState == SPORT_PAUSED) {
+            requestSportResume();
+        }
+        // IDLE/FINISHED: stale notification action, ignore so a late
+        // tap can never wipe a finished, unexported session.
+    }
+
+    private void requestSportStart() {
+        if (!hasLocationPermission()) {
+            // Stay in the current state (previous data intact) until
+            // permission is actually granted.
+            sportPendingStart = true;
+            sportPendingResume = false;
+            sportStatusOverride = "要俾「精確位置」權限先記錄到。";
+            renderSport();
+            requestPermissions(new String[]{
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION},
+                    REQ_LOCATION);
+            return;
+        }
+        beginSportRecording();
+    }
+
+    private void requestSportResume() {
+        if (!hasLocationPermission()) {
+            sportPendingResume = true;
+            sportPendingStart = false;
+            sportStatusOverride = "定位權限冇咗，俾返「精確位置」先繼續到。";
+            renderSport();
+            requestPermissions(new String[]{
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION},
+                    REQ_LOCATION);
+            return;
+        }
+        resumeSport();
+    }
+
+    /** Permission result hook for sport (called for REQ_LOCATION). */
+    private void onSportPermissionResult() {
+        if (sportPendingStart) {
+            sportPendingStart = false;
+            if (hasLocationPermission()) {
+                beginSportRecording();
+            } else {
+                sportStatusOverride = "未俾精確位置權限，冇開始記錄。"
+                        + "撳開始可以再試。";
+                renderSport();
+            }
+        } else if (sportPendingResume) {
+            sportPendingResume = false;
+            if (hasLocationPermission()
+                    && sportState == SPORT_PAUSED) {
+                resumeSport();
+            } else if (sportState == SPORT_PAUSED) {
+                sportStatusOverride = "未俾精確位置權限，記錄維持暫停。"
+                        + "撳繼續可以再試。";
+                renderSport();
+            }
+        }
+    }
+
+    private void beginSportRecording() {
+        resetSportData();
+        clearSportFiles();
+        sportState = SPORT_RECORDING;
+        sportSegmentId = 1;
+        sportNeedSegmentBreak = false;
+        sportSessionStartWallMs = System.currentTimeMillis();
+        sportSegmentStartMs = SystemClock.elapsedRealtime();
+        sportStatusOverride = null;
+        startSportUpdates();
+        persistSportMeta();
+        renderSport();
+    }
+
+    private void pauseSport() {
+        sportElapsedBaseMs += SystemClock.elapsedRealtime()
+                - sportSegmentStartMs;
+        sportState = SPORT_PAUSED;
+        sportNeedSegmentBreak = true;
+        sportStatusOverride = null;
+        stopSportUpdates(false);
+        persistSportMeta();
+        renderSport();
+    }
+
+    private void resumeSport() {
+        sportState = SPORT_RECORDING;
+        sportSegmentStartMs = SystemClock.elapsedRealtime();
+        sportNeedSegmentBreak = true;
+        sportStatusOverride = null;
+        startSportUpdates();
+        persistSportMeta();
         renderSport();
     }
 
     private void resetSportData() {
         sportPoints.clear();
         sportPointDistances.clear();
+        sportPointSegments.clear();
+        sportPointAltitudes.clear();
+        sportPointSmoothedAltitudes.clear();
         sportTotalMeters = 0;
         sportElapsedBaseMs = 0;
         sportSmoothedAltitude = Double.NaN;
         sportAscentMeters = 0;
         sportDescentMeters = 0;
         sportLastAltitudeForGain = Double.NaN;
+        sportSegmentId = 1;
+        sportNeedSegmentBreak = false;
+        sportAltitudeUseMsl = null;
+        sportExported = false;
+        sportSessionStartWallMs = 0;
     }
 
     private void startSportUpdates() {
@@ -2044,9 +2386,13 @@ public class MainActivity extends Activity {
             locationManager.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER, 1000, 1,
                     sportListener, Looper.getMainLooper());
+            if (!locationManager.isProviderEnabled(
+                    LocationManager.GPS_PROVIDER)) {
+                sportStatusOverride = "GPS 未開啟，記錄暫停更新，"
+                        + "開返定位會自動繼續。";
+            }
         } catch (SecurityException | IllegalArgumentException e) {
-            sportStatus.setText("開唔到 GPS：" + e.getMessage());
-            return;
+            sportStatusOverride = "開唔到 GPS：" + e.getMessage();
         }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
                 Manifest.permission.POST_NOTIFICATIONS)
@@ -2055,28 +2401,41 @@ public class MainActivity extends Activity {
                     Manifest.permission.POST_NOTIFICATIONS}, 1003);
         }
         SportService.start(this, sportNotificationText());
+        sportLastNotificationMs = SystemClock.elapsedRealtime();
         mainHandler.removeCallbacks(sportTickRunnable);
         mainHandler.postDelayed(sportTickRunnable, 1000);
     }
 
-    private void stopSportUpdates() {
+    private void stopSportUpdates(boolean stopService) {
         if (locationManager != null) {
             try {
                 locationManager.removeUpdates(sportListener);
             } catch (Exception ignored) {
             }
         }
-        SportService.stop(this);
+        if (stopService) {
+            SportService.stop(this);
+        } else {
+            SportService.updateText(this,
+                    sportNotificationText(), true);
+            sportLastNotificationMs = SystemClock.elapsedRealtime();
+        }
         mainHandler.removeCallbacks(sportTickRunnable);
     }
 
     private void finishSport() {
+        if (sportState != SPORT_RECORDING
+                && sportState != SPORT_PAUSED) {
+            return; // stale notification tap / double finish
+        }
         if (sportState == SPORT_RECORDING) {
             sportElapsedBaseMs += SystemClock.elapsedRealtime()
                     - sportSegmentStartMs;
         }
         sportState = SPORT_FINISHED;
-        stopSportUpdates();
+        sportStatusOverride = null;
+        stopSportUpdates(true);
+        persistSportMeta();
         renderSport();
     }
 
@@ -2088,9 +2447,26 @@ public class MainActivity extends Activity {
         return ms;
     }
 
+    /**
+     * Altitude from one consistent source for the whole session: the
+     * first altitude-bearing point decides MSL (Android 14+, when
+     * available) vs ellipsoidal, so the series never jumps between
+     * the two datums mid-recording.
+     */
     private double sportAltitudeOf(Location loc) {
-        if (Build.VERSION.SDK_INT >= 34 && loc.hasMslAltitude()) {
-            return loc.getMslAltitudeMeters();
+        boolean hasMsl = Build.VERSION.SDK_INT >= 34
+                && loc.hasMslAltitude();
+        if (sportAltitudeUseMsl == null) {
+            if (hasMsl) {
+                sportAltitudeUseMsl = true;
+            } else if (loc.hasAltitude()) {
+                sportAltitudeUseMsl = false;
+            } else {
+                return Double.NaN;
+            }
+        }
+        if (sportAltitudeUseMsl) {
+            return hasMsl ? loc.getMslAltitudeMeters() : Double.NaN;
         }
         return loc.hasAltitude() ? loc.getAltitude() : Double.NaN;
     }
@@ -2099,20 +2475,49 @@ public class MainActivity extends Activity {
         if (loc.hasAccuracy() && loc.getAccuracy() > 30) {
             return;
         }
-        if (!sportPoints.isEmpty()) {
+        boolean segmentBreak = sportNeedSegmentBreak
+                || sportPoints.isEmpty();
+        if (!sportPoints.isEmpty() && !segmentBreak) {
             Location last = sportPoints.get(sportPoints.size() - 1);
             float dist = last.distanceTo(loc);
             long dt = loc.getTime() - last.getTime();
-            if (dist < 2 && dt < 5000) {
-                return;
+            if (dt <= 0) {
+                return; // out-of-order / duplicate timestamp
             }
-            if (dt > 0 && dist / (dt / 1000.0) > 60) {
-                return;
+            if (dt > 30000) {
+                // Long GPS gap (tunnel, signal loss): start a new
+                // segment instead of counting the straight-line jump.
+                segmentBreak = true;
+            } else {
+                double impliedSpeed = dist / (dt / 1000.0); // m/s
+                if (impliedSpeed > 60) {
+                    return; // teleport / bad fix
+                }
+                // Stationary drift filter: standing still, GPS wander
+                // of a few metres must not accumulate distance. Slow
+                // walking reports speed well above 0.3 m/s and moves
+                // further than the drift radius, so it is kept.
+                if (loc.hasSpeed() && loc.getSpeed() < 0.3f
+                        && dist < 8) {
+                    return;
+                }
+                if (dist < 2 && dt < 5000) {
+                    return;
+                }
+                if (!loc.hasSpeed() && dist < 3 && dt < 10000
+                        && impliedSpeed < 0.3) {
+                    return;
+                }
+                sportTotalMeters += dist;
             }
-            sportTotalMeters += dist;
         }
-        sportPoints.add(loc);
-        sportPointDistances.add(sportTotalMeters);
+        if (segmentBreak && !sportPoints.isEmpty()) {
+            sportSegmentId++;
+            // Altitude gain tracking restarts per segment so a jump
+            // between segments is not counted as climb/descent.
+            sportLastAltitudeForGain = Double.NaN;
+        }
+        sportNeedSegmentBreak = false;
         double alt = sportAltitudeOf(loc);
         if (!Double.isNaN(alt)) {
             sportSmoothedAltitude = Double.isNaN(sportSmoothedAltitude)
@@ -2131,24 +2536,42 @@ public class MainActivity extends Activity {
                 }
             }
         }
+        // New data after an export means the session as a whole is
+        // no longer fully exported (start-over must confirm again).
+        sportExported = false;
+        sportPoints.add(loc);
+        sportPointDistances.add(sportTotalMeters);
+        sportPointSegments.add(sportSegmentId);
+        sportPointAltitudes.add(alt);
+        sportPointSmoothedAltitudes.add(sportSmoothedAltitude);
+        appendSportPointToFile(loc, alt, sportTotalMeters,
+                sportSegmentId, sportSmoothedAltitude);
+        persistSportMeta();
         if (currentScreen == SCREEN_SPORT) {
             renderSport();
         }
     }
 
     private double sportGradientPercent() {
-        if (sportPoints.size() < 2 || sportTotalMeters < 20) {
+        int n = sportPoints.size();
+        if (n < 2 || sportTotalMeters < 20) {
             return Double.NaN;
         }
+        int currentSegment = sportPointSegments.get(n - 1);
         double targetDist = sportTotalMeters - 50;
-        int i = sportPoints.size() - 1;
-        while (i > 0 && sportPointDistances.get(i) > targetDist) {
+        int i = n - 1;
+        while (i > 0 && sportPointDistances.get(i) > targetDist
+                && sportPointSegments.get(i - 1) == currentSegment) {
             i--;
         }
+        if (sportPointSegments.get(i) != currentSegment) {
+            return Double.NaN;
+        }
         double runDist = sportTotalMeters - sportPointDistances.get(i);
-        double altNow = sportAltitudeOf(
-                sportPoints.get(sportPoints.size() - 1));
-        double altThen = sportAltitudeOf(sportPoints.get(i));
+        // Smoothed altitudes, matching the displayed altitude, so the
+        // gradient does not swing with raw GPS altitude noise.
+        double altNow = sportPointSmoothedAltitudes.get(n - 1);
+        double altThen = sportPointSmoothedAltitudes.get(i);
         if (runDist < 20 || Double.isNaN(altNow) || Double.isNaN(altThen)) {
             return Double.NaN;
         }
@@ -2160,11 +2583,21 @@ public class MainActivity extends Activity {
             return 0;
         }
         Location last = sportPoints.get(sportPoints.size() - 1);
+        // No fresh fix for a while (tunnel, stationary filtering):
+        // speed decays to 0 instead of freezing at the last value.
+        if (System.currentTimeMillis() - last.getTime() > 5000) {
+            return 0;
+        }
         if (last.hasSpeed()) {
             return last.getSpeed() * 3.6;
         }
         if (sportPoints.size() >= 2) {
-            Location prev = sportPoints.get(sportPoints.size() - 2);
+            int n = sportPoints.size();
+            if (!sportPointSegments.get(n - 1)
+                    .equals(sportPointSegments.get(n - 2))) {
+                return 0;
+            }
+            Location prev = sportPoints.get(n - 2);
             long dt = last.getTime() - prev.getTime();
             if (dt > 0) {
                 return prev.distanceTo(last) / (dt / 1000.0) * 3.6;
@@ -2177,9 +2610,9 @@ public class MainActivity extends Activity {
         if (kmh < 0.5) {
             return "--";
         }
-        double secPerKm = 3600.0 / kmh;
+        long totalSec = Math.round(3600.0 / kmh);
         return String.format(Locale.US, "%d'%02d\" /km",
-                (int) (secPerKm / 60), (int) Math.round(secPerKm % 60));
+                totalSec / 60, totalSec % 60);
     }
 
     private void renderSport() {
@@ -2211,23 +2644,40 @@ public class MainActivity extends Activity {
         addInfoRow(sportRows, "記錄點", sportPoints.size() + " 個");
         switch (sportState) {
             case SPORT_RECORDING:
-                sportStatus.setText(sportPoints.isEmpty()
-                        ? "搜尋衛星中…去室外鎖定後開始計里程。"
-                        : "記錄中");
                 sportStartButton.setText("暫停");
                 break;
             case SPORT_PAUSED:
-                sportStatus.setText("已暫停");
                 sportStartButton.setText("繼續");
                 break;
             case SPORT_FINISHED:
-                sportStatus.setText("完成，可以導出 GPX / CSV。");
                 sportStartButton.setText("開始新記錄");
                 break;
             default:
-                sportStatus.setText("撳開始記錄，室外 GPS 鎖定後數據最準。記錄中可以鎖屏。");
                 sportStartButton.setText("開始");
                 break;
+        }
+        // A status override (GPS off, permission denied, restored,
+        // exported...) wins over the default state text so the
+        // per-second tick render cannot overwrite it.
+        if (sportStatusOverride != null) {
+            sportStatus.setText(sportStatusOverride);
+        } else {
+            switch (sportState) {
+                case SPORT_RECORDING:
+                    sportStatus.setText(sportPoints.isEmpty()
+                            ? "搜尋衛星中…去室外鎖定後開始計里程。"
+                            : "記錄中");
+                    break;
+                case SPORT_PAUSED:
+                    sportStatus.setText("已暫停");
+                    break;
+                case SPORT_FINISHED:
+                    sportStatus.setText("完成，可以導出 GPX / CSV。");
+                    break;
+                default:
+                    sportStatus.setText("撳開始記錄，室外 GPS 鎖定後數據最準。記錄中可以鎖屏。");
+                    break;
+            }
         }
         boolean hasData = !sportPoints.isEmpty();
         sportFinishButton.setEnabled(
@@ -2237,7 +2687,17 @@ public class MainActivity extends Activity {
         sportExportCsvButton.setEnabled(hasData
                 && sportState != SPORT_RECORDING);
         if (sportState == SPORT_RECORDING) {
-            SportService.updateText(this, sportNotificationText());
+            long now = SystemClock.elapsedRealtime();
+            // Throttle notification rebuilds to every 5 seconds
+            // (state changes update immediately elsewhere); also keep
+            // the persisted elapsed reasonably fresh.
+            if (now - sportLastNotificationMs >= 5000) {
+                SportService.updateText(this, sportNotificationText());
+                sportLastNotificationMs = now;
+            }
+            if (now - sportLastPersistMs >= 5000) {
+                persistSportMeta();
+            }
         }
     }
 
@@ -2249,8 +2709,10 @@ public class MainActivity extends Activity {
     }
 
     private String sportFileBaseName() {
+        long when = sportSessionStartWallMs > 0
+                ? sportSessionStartWallMs : System.currentTimeMillis();
         return "sport-" + new SimpleDateFormat("yyyyMMdd-HHmmss",
-                Locale.US).format(new Date());
+                Locale.US).format(new Date(when));
     }
 
     private void exportSport(boolean gpx) {
@@ -2281,16 +2743,22 @@ public class MainActivity extends Activity {
             } else {
                 File dir = getExternalFilesDir(
                         Environment.DIRECTORY_DOWNLOADS);
+                if (dir == null) {
+                    throw new IllegalStateException("儲存空間不可用");
+                }
                 File file = new File(dir, name);
                 try (OutputStream out = new FileOutputStream(file)) {
                     out.write(content.getBytes(StandardCharsets.UTF_8));
                 }
                 where = file.getAbsolutePath();
             }
-            sportStatus.setText("已導出：" + where);
+            sportExported = true;
+            persistSportMeta();
+            sportStatusOverride = "已導出：" + where;
         } catch (Exception e) {
-            sportStatus.setText("導出失敗：" + e.getMessage());
+            sportStatusOverride = "導出失敗：" + e.getMessage();
         }
+        renderSport();
     }
 
     private String buildGpx() {
@@ -2301,19 +2769,32 @@ public class MainActivity extends Activity {
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         sb.append("<gpx version=\"1.1\" creator=\"kk tools\" ")
                 .append("xmlns=\"http://www.topografix.com/GPX/1/1\">\n");
-        sb.append("<trk><name>運動記錄</name><trkseg>\n");
-        for (Location loc : sportPoints) {
+        sb.append("<trk><name>運動記錄</name>");
+        int openSegment = -1;
+        for (int i = 0; i < sportPoints.size(); i++) {
+            int segment = sportPointSegments.get(i);
+            if (segment != openSegment) {
+                if (openSegment != -1) {
+                    sb.append("</trkseg>");
+                }
+                sb.append("\n<trkseg>\n");
+                openSegment = segment;
+            }
+            Location loc = sportPoints.get(i);
             sb.append(String.format(Locale.US,
                     "<trkpt lat=\"%.7f\" lon=\"%.7f\">",
                     loc.getLatitude(), loc.getLongitude()));
-            double alt = sportAltitudeOf(loc);
+            double alt = sportPointAltitudes.get(i);
             if (!Double.isNaN(alt)) {
                 sb.append(String.format(Locale.US, "<ele>%.1f</ele>", alt));
             }
             sb.append("<time>").append(iso.format(new Date(loc.getTime())))
                     .append("</time></trkpt>\n");
         }
-        sb.append("</trkseg></trk>\n</gpx>\n");
+        if (openSegment != -1) {
+            sb.append("</trkseg>");
+        }
+        sb.append("\n</trk>\n</gpx>\n");
         return sb.toString();
     }
 
@@ -2322,10 +2803,10 @@ public class MainActivity extends Activity {
                 "yyyy-MM-dd HH:mm:ss", Locale.US);
         StringBuilder sb = new StringBuilder();
         sb.append("time,latitude,longitude,altitude_m,speed_kmh,")
-                .append("distance_m\n");
+                .append("distance_m,segment\n");
         for (int i = 0; i < sportPoints.size(); i++) {
             Location loc = sportPoints.get(i);
-            double alt = sportAltitudeOf(loc);
+            double alt = sportPointAltitudes.get(i);
             sb.append(fmt.format(new Date(loc.getTime()))).append(',')
                     .append(String.format(Locale.US, "%.7f,%.7f,",
                             loc.getLatitude(), loc.getLongitude()))
@@ -2338,6 +2819,8 @@ public class MainActivity extends Activity {
                     .append(',')
                     .append(String.format(Locale.US, "%.1f",
                             sportPointDistances.get(i)))
+                    .append(',')
+                    .append(sportPointSegments.get(i))
                     .append('\n');
         }
         return sb.toString();
