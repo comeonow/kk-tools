@@ -2195,19 +2195,32 @@ public class MainActivity extends Activity {
         return new File(sportHistoryDir(), id + ".csv");
     }
 
+    // archiveCurrentSportSession() outcomes. EMPTY and FAILED must
+    // stay distinct: EMPTY means nothing to lose, FAILED means
+    // points exist but are not in history yet, so callers must not
+    // claim "saved" or discard the session.
+    private static final int ARCHIVE_EMPTY = 0;
+    private static final int ARCHIVE_SAVED = 1;
+    private static final int ARCHIVE_FAILED = 2;
+
     /**
      * Archive the current session into history. Idempotent for the
      * same session id (overwrite), preserves an already-exported
-     * marker. Returns false when there is nothing worth saving
-     * (no points) or writing failed.
+     * marker. Returns ARCHIVE_EMPTY when there is nothing worth
+     * saving (no points), ARCHIVE_SAVED when the record is in
+     * history, ARCHIVE_FAILED when points exist but writing failed
+     * (session data is left untouched so a retry can succeed).
      */
-    private boolean archiveCurrentSportSession() {
-        if (sportPoints.isEmpty() || sportSessionStartWallMs <= 0) {
-            return false;
+    private int archiveCurrentSportSession() {
+        if (sportPoints.isEmpty()) {
+            return ARCHIVE_EMPTY;
+        }
+        if (sportSessionStartWallMs <= 0) {
+            return ARCHIVE_FAILED; // points but no id to file under
         }
         long id = sportSessionStartWallMs;
         if (id == sportArchivedId) {
-            return true; // already saved (or user deleted it on purpose)
+            return ARCHIVE_SAVED; // already saved into history
         }
         boolean exported = sportExported;
         SportRecord existing = loadSportRecord(id);
@@ -2234,9 +2247,9 @@ public class MainActivity extends Activity {
                     points.toString());
             writeFileAtomic(sportHistoryMetaFile(id), meta);
             sportArchivedId = id;
-            return true;
+            return ARCHIVE_SAVED;
         } catch (Exception e) {
-            return false;
+            return ARCHIVE_FAILED;
         }
     }
 
@@ -2436,10 +2449,19 @@ public class MainActivity extends Activity {
                 .setPositiveButton("刪除", (dialog, which) -> {
                     sportHistoryMetaFile(record.id).delete();
                     sportHistoryPointsFile(record.id).delete();
-                    if (record.id == sportSessionStartWallMs) {
-                        // Do not resurrect a record the user just
-                        // deleted when the next recording starts.
-                        sportArchivedId = record.id;
+                    if (record.id == sportSessionStartWallMs
+                            && sportState == SPORT_FINISHED) {
+                        // This record IS the current session: clear
+                        // the session files and in-memory state too,
+                        // otherwise relaunch would restore the
+                        // FINISHED session and re-archive it,
+                        // resurrecting the deleted record. (An
+                        // in-memory flag alone does not survive
+                        // process death, and onDestroy would
+                        // re-persist the FINISHED meta.)
+                        resetSportData();
+                        sportState = SPORT_IDLE;
+                        clearSportFiles();
                     }
                     sportStatusOverride = "已刪除一段已保存記錄。";
                     renderSport();
@@ -2584,15 +2606,24 @@ public class MainActivity extends Activity {
                 }
             } else if (state == SPORT_PAUSED || state == SPORT_FINISHED) {
                 sportState = state;
-                if (state == SPORT_FINISHED) {
+                if (state == SPORT_PAUSED) {
+                    sportStatusOverride = "已恢復未完成嘅記錄，撳繼續或者完成。";
+                } else {
                     // Finished before history existed (or crash before
                     // archiving): save it into history now so it is
-                    // not lost when a new recording starts.
-                    archiveCurrentSportSession();
+                    // not lost when a new recording starts. Only
+                    // claim "saved" when the archive really landed;
+                    // on failure the session files stay put (the
+                    // persistSportMeta below) so it can be retried.
+                    int archived = archiveCurrentSportSession();
+                    if (archived == ARCHIVE_SAVED) {
+                        sportStatusOverride = "已恢復完成嘅記錄，已保存喺已保存記錄，可以之後一次過導出。";
+                    } else if (archived == ARCHIVE_EMPTY) {
+                        sportStatusOverride = "已恢復完成嘅記錄（冇記錄點，冇保存）。";
+                    } else {
+                        sportStatusOverride = "已恢復完成嘅記錄，但保存去已保存記錄失敗（寫檔出錯）。可以先導出 GPX / CSV 備份，唔好開始新記錄住。";
+                    }
                 }
-                sportStatusOverride = state == SPORT_PAUSED
-                        ? "已恢復未完成嘅記錄，撳繼續或者完成。"
-                        : "已恢復完成嘅記錄，已保存喺已保存記錄，可以之後一次過導出。";
             } else {
                 sportState = SPORT_IDLE;
             }
@@ -2688,7 +2719,13 @@ public class MainActivity extends Activity {
     private void beginSportRecording() {
         // Safety net: never discard points that were not archived
         // (e.g. finished session restored from an older version).
-        archiveCurrentSportSession();
+        // If archiving failed, abort instead of clearing the only
+        // copy; pressing start again retries the archive.
+        if (archiveCurrentSportSession() == ARCHIVE_FAILED) {
+            sportStatusOverride = "之前段記錄保存失敗（寫檔出錯），為免唔見咗，冇開始新記錄。可以先導出 GPX / CSV 備份，搞掂儲存空間再撳開始。";
+            renderSport();
+            return;
+        }
         resetSportData();
         clearSportFiles();
         sportState = SPORT_RECORDING;
@@ -2803,10 +2840,14 @@ public class MainActivity extends Activity {
         sportState = SPORT_FINISHED;
         stopSportUpdates(true);
         persistSportMeta();
-        boolean saved = archiveCurrentSportSession();
-        sportStatusOverride = saved
-                ? "完成，已自動保存去已保存記錄，可以之後一次過導出。"
-                : "完成（冇記錄點，冇保存）。";
+        int archived = archiveCurrentSportSession();
+        if (archived == ARCHIVE_SAVED) {
+            sportStatusOverride = "完成，已自動保存去已保存記錄，可以之後一次過導出。";
+        } else if (archived == ARCHIVE_EMPTY) {
+            sportStatusOverride = "完成（冇記錄點，冇保存）。";
+        } else {
+            sportStatusOverride = "完成，但保存去已保存記錄失敗（寫檔出錯）。記錄仲喺度，可以先導出 GPX / CSV 備份，或者撳開始新記錄再試保存。";
+        }
         renderSport();
         renderSportHistory();
     }
@@ -3242,7 +3283,11 @@ public class MainActivity extends Activity {
             if (!dir.exists()) {
                 dir.mkdirs();
             }
-            String name = sportFileBaseName(record.id) + ".gpx";
+            // Include the record id (start ms): the base name only
+            // has second precision, so two records started in the
+            // same second would collide in the cache.
+            String name = sportFileBaseName(record.id)
+                    + "-" + record.id + ".gpx";
             File file = new File(dir, name);
             try (OutputStream out = new FileOutputStream(file)) {
                 out.write(buildGpx(data.points, data.segments,

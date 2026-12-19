@@ -61,11 +61,15 @@
             android:exported="false"
             android:foregroundServiceType="location" />
         <!-- Serves cached GPX route files to map/GPX apps when a
-             saved sport record is tapped. -->
+             saved sport record is tapped. Not exported: the only
+             access is the per-URI read grant
+             (FLAG_GRANT_READ_URI_PERMISSION) handed to the chosen
+             map app, so other apps cannot guess a cache file name
+             and read a route. -->
         <provider
             android:name=".GpxProvider"
             android:authorities="com.kwok.trialapp.gpx"
-            android:exported="true"
+            android:exported="false"
             android:grantUriPermissions="true" />
     </application>
 
