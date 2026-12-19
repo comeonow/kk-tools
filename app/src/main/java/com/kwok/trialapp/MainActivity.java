@@ -437,6 +437,9 @@ public class MainActivity extends Activity {
     private Button sportFinishButton;
     private Button sportExportGpxButton;
     private Button sportExportCsvButton;
+    private Button sportExportAllGpxButton;
+    private Button sportExportAllCsvButton;
+    private LinearLayout sportHistoryRows;
     private static final int SPORT_IDLE = 0;
     private static final int SPORT_RECORDING = 1;
     private static final int SPORT_PAUSED = 2;
@@ -460,6 +463,7 @@ public class MainActivity extends Activity {
     private Boolean sportAltitudeUseMsl = null;
     private boolean sportExported = false;
     private long sportSessionStartWallMs = 0;
+    private long sportArchivedId = 0;
     private boolean sportPendingStart = false;
     private boolean sportPendingResume = false;
     private String sportStatusOverride = null;
@@ -746,6 +750,15 @@ public class MainActivity extends Activity {
         sportFinishButton.setOnClickListener(v -> finishSport());
         sportExportGpxButton.setOnClickListener(v -> exportSport(true));
         sportExportCsvButton.setOnClickListener(v -> exportSport(false));
+        sportExportAllGpxButton =
+                findViewById(R.id.sportExportAllGpxButton);
+        sportExportAllCsvButton =
+                findViewById(R.id.sportExportAllCsvButton);
+        sportHistoryRows = findViewById(R.id.sportHistoryRows);
+        sportExportAllGpxButton.setOnClickListener(
+                v -> exportAllSportHistory(true));
+        sportExportAllCsvButton.setOnClickListener(
+                v -> exportAllSportHistory(false));
         sportCallback = new SportService.ActionCallback() {
             @Override
             public void onPauseResume() {
@@ -1077,6 +1090,7 @@ public class MainActivity extends Activity {
         hideAllScreens();
         sportLayout.setVisibility(View.VISIBLE);
         renderSport();
+        renderSportHistory();
     }
 
     @Override
@@ -2063,48 +2077,69 @@ public class MainActivity extends Activity {
         return new File(getFilesDir(), "sport_points.csv");
     }
 
+    private String buildSportMeta(int state, long elapsedMs,
+            long startWallMs, double totalMeters, double ascent,
+            double descent, double smoothedAlt, double lastAltForGain,
+            int segmentId, boolean needSegmentBreak, Boolean useMsl,
+            boolean exported, int pointCount) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("v1\n");
+        sb.append(state).append('\n');
+        sb.append(elapsedMs).append('\n');
+        sb.append(startWallMs).append('\n');
+        sb.append(totalMeters).append('\n');
+        sb.append(ascent).append('\n');
+        sb.append(descent).append('\n');
+        sb.append(smoothedAlt).append('\n');
+        sb.append(lastAltForGain).append('\n');
+        sb.append(segmentId).append('\n');
+        sb.append(needSegmentBreak ? 1 : 0).append('\n');
+        sb.append(useMsl == null ? -1 : (useMsl ? 1 : 0)).append('\n');
+        sb.append(exported ? 1 : 0).append('\n');
+        sb.append(pointCount).append('\n');
+        return sb.toString();
+    }
+
+    private void writeFileAtomic(File target, String content)
+            throws Exception {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
+        File tmp = new File(parent, target.getName() + ".tmp");
+        try (OutputStream out = new FileOutputStream(tmp)) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+        if (!tmp.renameTo(target)) {
+            try (OutputStream out = new FileOutputStream(target)) {
+                out.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+            tmp.delete();
+        }
+    }
+
     private void persistSportMeta() {
         if (sportState == SPORT_IDLE && sportPoints.isEmpty()) {
             return;
         }
-        StringBuilder sb = new StringBuilder();
-        sb.append("v1\n");
-        sb.append(sportState).append('\n');
-        sb.append(sportElapsedMs()).append('\n'); // elapsed at save
-        sb.append(sportSessionStartWallMs).append('\n');
-        sb.append(sportTotalMeters).append('\n');
-        sb.append(sportAscentMeters).append('\n');
-        sb.append(sportDescentMeters).append('\n');
-        sb.append(sportSmoothedAltitude).append('\n');
-        sb.append(sportLastAltitudeForGain).append('\n');
-        sb.append(sportSegmentId).append('\n');
-        sb.append(sportNeedSegmentBreak ? 1 : 0).append('\n');
-        sb.append(sportAltitudeUseMsl == null ? -1
-                : (sportAltitudeUseMsl ? 1 : 0)).append('\n');
-        sb.append(sportExported ? 1 : 0).append('\n');
-        sb.append(sportPoints.size()).append('\n');
-        File tmp = new File(getFilesDir(), "sport_session.meta.tmp");
-        try (OutputStream out = new FileOutputStream(tmp)) {
-            out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        String content = buildSportMeta(sportState, sportElapsedMs(),
+                sportSessionStartWallMs, sportTotalMeters,
+                sportAscentMeters, sportDescentMeters,
+                sportSmoothedAltitude, sportLastAltitudeForGain,
+                sportSegmentId, sportNeedSegmentBreak,
+                sportAltitudeUseMsl, sportExported, sportPoints.size());
+        try {
+            writeFileAtomic(sportMetaFile(), content);
         } catch (Exception e) {
             return;
-        }
-        // renameTo is atomic on the same filesystem; fall back to a
-        // direct write if it fails for any reason.
-        if (!tmp.renameTo(sportMetaFile())) {
-            try (OutputStream out = new FileOutputStream(sportMetaFile())) {
-                out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
-            } catch (Exception ignored) {
-            }
-            tmp.delete();
         }
         sportLastPersistMs = SystemClock.elapsedRealtime();
     }
 
-    private void appendSportPointToFile(Location loc, double alt,
-                                        double cumDist, int segment,
-                                        double smoothedAlt) {
-        String line = String.format(Locale.US,
+    private String sportPointLine(Location loc, double alt,
+                                  double cumDist, int segment,
+                                  double smoothedAlt) {
+        return String.format(Locale.US,
                 "%d,%.7f,%.7f,%s,%s,%.1f,%d,%s\n",
                 loc.getTime(), loc.getLatitude(), loc.getLongitude(),
                 Double.isNaN(alt) ? "" : String.format(Locale.US, "%.2f", alt),
@@ -2113,6 +2148,13 @@ public class MainActivity extends Activity {
                 cumDist, segment,
                 Double.isNaN(smoothedAlt) ? ""
                         : String.format(Locale.US, "%.2f", smoothedAlt));
+    }
+
+    private void appendSportPointToFile(Location loc, double alt,
+                                        double cumDist, int segment,
+                                        double smoothedAlt) {
+        String line = sportPointLine(loc, alt, cumDist, segment,
+                smoothedAlt);
         try (OutputStream out = new FileOutputStream(sportPointsFile(), true)) {
             out.write(line.getBytes(StandardCharsets.UTF_8));
         } catch (Exception ignored) {
@@ -2122,6 +2164,332 @@ public class MainActivity extends Activity {
     private void clearSportFiles() {
         sportMetaFile().delete();
         sportPointsFile().delete();
+    }
+
+    // ---------- Sport history (auto-saved finished records) ----------
+    //
+    // Every finished recording is archived to
+    // files/sport_history/<startWallMs>.meta + .csv (same formats as
+    // the live session files) so records accumulate until the user
+    // exports them in batch and deletes them manually. Exporting
+    // never deletes; starting a new recording never touches history.
+
+    private static class SportRecord {
+        long id; // session start wall ms
+        long elapsedMs;
+        double totalMeters;
+        boolean exported;
+        int pointCount;
+        List<String> metaLines;
+    }
+
+    private File sportHistoryDir() {
+        return new File(getFilesDir(), "sport_history");
+    }
+
+    private File sportHistoryMetaFile(long id) {
+        return new File(sportHistoryDir(), id + ".meta");
+    }
+
+    private File sportHistoryPointsFile(long id) {
+        return new File(sportHistoryDir(), id + ".csv");
+    }
+
+    /**
+     * Archive the current session into history. Idempotent for the
+     * same session id (overwrite), preserves an already-exported
+     * marker. Returns false when there is nothing worth saving
+     * (no points) or writing failed.
+     */
+    private boolean archiveCurrentSportSession() {
+        if (sportPoints.isEmpty() || sportSessionStartWallMs <= 0) {
+            return false;
+        }
+        long id = sportSessionStartWallMs;
+        if (id == sportArchivedId) {
+            return true; // already saved (or user deleted it on purpose)
+        }
+        boolean exported = sportExported;
+        SportRecord existing = loadSportRecord(id);
+        if (existing != null && existing.exported) {
+            exported = true;
+        }
+        StringBuilder points = new StringBuilder();
+        for (int i = 0; i < sportPoints.size(); i++) {
+            points.append(sportPointLine(sportPoints.get(i),
+                    sportPointAltitudes.get(i),
+                    sportPointDistances.get(i),
+                    sportPointSegments.get(i),
+                    sportPointSmoothedAltitudes.get(i)));
+        }
+        String meta = buildSportMeta(SPORT_FINISHED, sportElapsedMs(),
+                id, sportTotalMeters, sportAscentMeters,
+                sportDescentMeters, sportSmoothedAltitude,
+                sportLastAltitudeForGain, sportSegmentId, false,
+                sportAltitudeUseMsl, exported, sportPoints.size());
+        try {
+            // Points first, meta last: a meta without points is
+            // skipped on load, points without meta are ignored.
+            writeFileAtomic(sportHistoryPointsFile(id),
+                    points.toString());
+            writeFileAtomic(sportHistoryMetaFile(id), meta);
+            sportArchivedId = id;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private List<String> readLines(File file) throws Exception {
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new FileInputStream(file),
+                        StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                lines.add(line.trim());
+            }
+        }
+        return lines;
+    }
+
+    private SportRecord parseSportRecord(long id, List<String> lines) {
+        if (lines.size() < 14 || !"v1".equals(lines.get(0))) {
+            return null;
+        }
+        SportRecord record = new SportRecord();
+        record.id = id;
+        record.elapsedMs = Long.parseLong(lines.get(2));
+        record.totalMeters = Double.parseDouble(lines.get(4));
+        record.exported = "1".equals(lines.get(12));
+        record.pointCount = Integer.parseInt(lines.get(13));
+        record.metaLines = lines;
+        return record;
+    }
+
+    private SportRecord loadSportRecord(long id) {
+        try {
+            File meta = sportHistoryMetaFile(id);
+            if (!meta.exists()) {
+                return null;
+            }
+            return parseSportRecord(id, readLines(meta));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** All saved records, newest first; corrupt entries skipped. */
+    private List<SportRecord> loadSportHistory() {
+        List<SportRecord> records = new ArrayList<>();
+        File[] files = sportHistoryDir().listFiles();
+        if (files == null) {
+            return records;
+        }
+        for (File file : files) {
+            String name = file.getName();
+            if (!name.endsWith(".meta")) {
+                continue;
+            }
+            try {
+                long id = Long.parseLong(
+                        name.substring(0, name.length() - 5));
+                SportRecord record = parseSportRecord(id,
+                        readLines(file));
+                if (record != null && record.pointCount > 0) {
+                    records.add(record);
+                }
+            } catch (Exception ignored) {
+                // Corrupt history entry: skip, never crash.
+            }
+        }
+        records.sort((a, b) -> Long.compare(b.id, a.id));
+        return records;
+    }
+
+    private void markSportRecordExported(SportRecord record) {
+        if (record.exported) {
+            return;
+        }
+        record.exported = true;
+        if (record.metaLines != null && record.metaLines.size() >= 14) {
+            record.metaLines.set(12, "1");
+            StringBuilder sb = new StringBuilder();
+            for (String line : record.metaLines) {
+                sb.append(line).append('\n');
+            }
+            try {
+                writeFileAtomic(sportHistoryMetaFile(record.id),
+                        sb.toString());
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private String sportRecordLabel(SportRecord record) {
+        String when = new SimpleDateFormat("yyyy-MM-dd HH:mm",
+                Locale.US).format(new Date(record.id));
+        long totalSec = record.elapsedMs / 1000;
+        return when + " ・ " + String.format(Locale.US, "%.2f km",
+                record.totalMeters / 1000.0)
+                + " ・ " + String.format(Locale.US, "%02d:%02d:%02d",
+                        totalSec / 3600, (totalSec % 3600) / 60,
+                        totalSec % 60)
+                + " ・ " + record.pointCount + " 點"
+                + (record.exported ? " ・ 已導出" : "");
+    }
+
+    private Button sportHistoryButton(String text) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setAllCaps(false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        button.setTextColor(getColor(R.color.md_on_primary));
+        button.setBackgroundResource(R.drawable.bg_button_primary);
+        button.setStateListAnimator(null);
+        button.setMinHeight(dp(48));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        params.setMarginEnd(dp(8));
+        button.setLayoutParams(params);
+        return button;
+    }
+
+    private void renderSportHistory() {
+        if (sportHistoryRows == null) {
+            return;
+        }
+        List<SportRecord> records = loadSportHistory();
+        sportHistoryRows.removeAllViews();
+        boolean hasRecords = !records.isEmpty();
+        if (sportExportAllGpxButton != null) {
+            sportExportAllGpxButton.setEnabled(hasRecords);
+            sportExportAllCsvButton.setEnabled(hasRecords);
+        }
+        if (!hasRecords) {
+            TextView empty = new TextView(this);
+            empty.setText("未有已保存記錄。完成一次記錄之後會自動保存喺呢度。");
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            empty.setTextColor(
+                    getColor(R.color.md_on_surface_variant));
+            LinearLayout.LayoutParams params =
+                    new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT);
+            params.topMargin = dp(12);
+            empty.setLayoutParams(params);
+            sportHistoryRows.addView(empty);
+            return;
+        }
+        for (SportRecord record : records) {
+            TextView label = new TextView(this);
+            label.setText(sportRecordLabel(record));
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            label.setTextColor(getColor(R.color.md_on_surface));
+            label.setBackgroundResource(R.drawable.bg_device);
+            int pad = dp(14);
+            label.setPadding(pad, pad, pad, pad);
+            LinearLayout.LayoutParams labelParams =
+                    new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT);
+            labelParams.topMargin = dp(12);
+            label.setLayoutParams(labelParams);
+            // Tap the record itself: open the route in a map/GPX
+            // app. Export/delete stay on their own buttons below.
+            label.setClickable(true);
+            label.setOnClickListener(
+                    v -> openSportRecordRoute(record));
+            sportHistoryRows.addView(label);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rowParams =
+                    new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT);
+            rowParams.topMargin = dp(8);
+            row.setLayoutParams(rowParams);
+            Button gpx = sportHistoryButton("導出 GPX");
+            Button csv = sportHistoryButton("導出 CSV");
+            Button delete = sportHistoryButton("刪除");
+            gpx.setOnClickListener(
+                    v -> exportSportRecord(record, true, true));
+            csv.setOnClickListener(
+                    v -> exportSportRecord(record, false, true));
+            delete.setOnClickListener(
+                    v -> confirmDeleteSportRecord(record));
+            row.addView(gpx);
+            row.addView(csv);
+            row.addView(delete);
+            sportHistoryRows.addView(row);
+        }
+    }
+
+    private void confirmDeleteSportRecord(SportRecord record) {
+        new AlertDialog.Builder(this)
+                .setTitle("刪除呢段記錄？")
+                .setMessage(sportRecordLabel(record)
+                        + "\n刪除之後冇得復原"
+                        + (record.exported ? "。" : "（未導出）。"))
+                .setNegativeButton("取消", null)
+                .setPositiveButton("刪除", (dialog, which) -> {
+                    sportHistoryMetaFile(record.id).delete();
+                    sportHistoryPointsFile(record.id).delete();
+                    if (record.id == sportSessionStartWallMs) {
+                        // Do not resurrect a record the user just
+                        // deleted when the next recording starts.
+                        sportArchivedId = record.id;
+                    }
+                    sportStatusOverride = "已刪除一段已保存記錄。";
+                    renderSport();
+                    renderSportHistory();
+                })
+                .show();
+    }
+
+    /** Load a saved record's points for export; null on failure. */
+    private SportPointData loadSportRecordPoints(SportRecord record) {
+        SportPointData data = new SportPointData();
+        try {
+            for (String line : readLines(
+                    sportHistoryPointsFile(record.id))) {
+                if (data.points.size() >= record.pointCount) {
+                    break;
+                }
+                String[] f = line.split(",", -1);
+                if (f.length < 8) {
+                    continue;
+                }
+                Location loc = new Location(
+                        LocationManager.GPS_PROVIDER);
+                loc.setTime(Long.parseLong(f[0]));
+                loc.setLatitude(Double.parseDouble(f[1]));
+                loc.setLongitude(Double.parseDouble(f[2]));
+                double alt = f[3].isEmpty() ? Double.NaN
+                        : Double.parseDouble(f[3]);
+                if (!Double.isNaN(alt)) {
+                    loc.setAltitude(alt);
+                }
+                if (!f[4].isEmpty()) {
+                    loc.setSpeed(Float.parseFloat(f[4]));
+                }
+                data.points.add(loc);
+                data.altitudes.add(alt);
+                data.distances.add(Double.parseDouble(f[5]));
+                data.segments.add(Integer.parseInt(f[6]));
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        return data.points.isEmpty() ? null : data;
+    }
+
+    private static class SportPointData {
+        final List<Location> points = new ArrayList<>();
+        final List<Double> distances = new ArrayList<>();
+        final List<Integer> segments = new ArrayList<>();
+        final List<Double> altitudes = new ArrayList<>();
     }
 
     /** Restore a persisted session, if any. Called once from onCreate. */
@@ -2216,9 +2584,15 @@ public class MainActivity extends Activity {
                 }
             } else if (state == SPORT_PAUSED || state == SPORT_FINISHED) {
                 sportState = state;
+                if (state == SPORT_FINISHED) {
+                    // Finished before history existed (or crash before
+                    // archiving): save it into history now so it is
+                    // not lost when a new recording starts.
+                    archiveCurrentSportSession();
+                }
                 sportStatusOverride = state == SPORT_PAUSED
                         ? "已恢復未完成嘅記錄，撳繼續或者完成。"
-                        : "已恢復完成嘅記錄，可以導出。";
+                        : "已恢復完成嘅記錄，已保存喺已保存記錄，可以之後一次過導出。";
             } else {
                 sportState = SPORT_IDLE;
             }
@@ -2233,19 +2607,9 @@ public class MainActivity extends Activity {
 
     private void onSportStartPause() {
         if (sportState == SPORT_IDLE || sportState == SPORT_FINISHED) {
-            // Starting over discards the previous session; confirm
-            // first if it was never exported.
-            if (!sportPoints.isEmpty() && !sportExported) {
-                new AlertDialog.Builder(this)
-                        .setTitle("開始新記錄？")
-                        .setMessage("上一段記錄未導出，開始新記錄會清走佢，"
-                                + "冇得復原。")
-                        .setNegativeButton("取消", null)
-                        .setPositiveButton("清走並開始",
-                                (dialog, which) -> requestSportStart())
-                        .show();
-                return;
-            }
+            // Finished records are auto-saved into history, so
+            // starting a new recording loses nothing: no
+            // confirmation needed.
             requestSportStart();
         } else if (sportState == SPORT_RECORDING) {
             pauseSport();
@@ -2322,6 +2686,9 @@ public class MainActivity extends Activity {
     }
 
     private void beginSportRecording() {
+        // Safety net: never discard points that were not archived
+        // (e.g. finished session restored from an older version).
+        archiveCurrentSportSession();
         resetSportData();
         clearSportFiles();
         sportState = SPORT_RECORDING;
@@ -2373,6 +2740,7 @@ public class MainActivity extends Activity {
         sportAltitudeUseMsl = null;
         sportExported = false;
         sportSessionStartWallMs = 0;
+        sportArchivedId = 0;
     }
 
     private void startSportUpdates() {
@@ -2433,10 +2801,14 @@ public class MainActivity extends Activity {
                     - sportSegmentStartMs;
         }
         sportState = SPORT_FINISHED;
-        sportStatusOverride = null;
         stopSportUpdates(true);
         persistSportMeta();
+        boolean saved = archiveCurrentSportSession();
+        sportStatusOverride = saved
+                ? "完成，已自動保存去已保存記錄，可以之後一次過導出。"
+                : "完成（冇記錄點，冇保存）。";
         renderSport();
+        renderSportHistory();
     }
 
     private long sportElapsedMs() {
@@ -2708,60 +3080,198 @@ public class MainActivity extends Activity {
                 (totalSec % 3600) / 60, totalSec % 60);
     }
 
-    private String sportFileBaseName() {
-        long when = sportSessionStartWallMs > 0
-                ? sportSessionStartWallMs : System.currentTimeMillis();
+    private String sportFileBaseName(long startWallMs) {
+        long when = startWallMs > 0
+                ? startWallMs : System.currentTimeMillis();
         return "sport-" + new SimpleDateFormat("yyyyMMdd-HHmmss",
                 Locale.US).format(new Date(when));
+    }
+
+    /** Write an export file to Downloads/kk-tools; returns where. */
+    private String writeSportExportFile(String name, String content,
+                                        String mime) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            values.put(MediaStore.Downloads.MIME_TYPE, mime);
+            values.put(MediaStore.Downloads.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/kk-tools");
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) {
+                throw new IllegalStateException("insert failed");
+            }
+            try (OutputStream out =
+                    getContentResolver().openOutputStream(uri)) {
+                if (out == null) {
+                    throw new IllegalStateException("open failed");
+                }
+                out.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+            // MediaStore auto-renames on name collision.
+            return "下載/kk-tools/" + name;
+        }
+        File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (dir == null) {
+            throw new IllegalStateException("儲存空間不可用");
+        }
+        File file = new File(dir, name);
+        int suffix = 2;
+        while (file.exists()) {
+            int dot = name.lastIndexOf('.');
+            file = new File(dir, name.substring(0, dot) + "-"
+                    + suffix + name.substring(dot));
+            suffix++;
+        }
+        try (OutputStream out = new FileOutputStream(file)) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+        return file.getAbsolutePath();
     }
 
     private void exportSport(boolean gpx) {
         if (sportPoints.isEmpty()) {
             return;
         }
-        String name = sportFileBaseName() + (gpx ? ".gpx" : ".csv");
-        String content = gpx ? buildGpx() : buildCsv();
-        String mime = gpx ? "application/gpx+xml" : "text/csv";
+        String name = sportFileBaseName(sportSessionStartWallMs)
+                + (gpx ? ".gpx" : ".csv");
+        String content = gpx
+                ? buildGpx(sportPoints, sportPointSegments,
+                        sportPointAltitudes)
+                : buildCsv(sportPoints, sportPointDistances,
+                        sportPointSegments, sportPointAltitudes);
         try {
-            String where;
-            if (Build.VERSION.SDK_INT >= 29) {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, name);
-                values.put(MediaStore.Downloads.MIME_TYPE, mime);
-                values.put(MediaStore.Downloads.RELATIVE_PATH,
-                        Environment.DIRECTORY_DOWNLOADS + "/kk-tools");
-                Uri uri = getContentResolver().insert(
-                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (uri == null) {
-                    throw new IllegalStateException("insert failed");
-                }
-                try (OutputStream out =
-                        getContentResolver().openOutputStream(uri)) {
-                    out.write(content.getBytes(StandardCharsets.UTF_8));
-                }
-                where = "下載/kk-tools/" + name;
-            } else {
-                File dir = getExternalFilesDir(
-                        Environment.DIRECTORY_DOWNLOADS);
-                if (dir == null) {
-                    throw new IllegalStateException("儲存空間不可用");
-                }
-                File file = new File(dir, name);
-                try (OutputStream out = new FileOutputStream(file)) {
-                    out.write(content.getBytes(StandardCharsets.UTF_8));
-                }
-                where = file.getAbsolutePath();
-            }
+            String where = writeSportExportFile(name, content,
+                    gpx ? "application/gpx+xml" : "text/csv");
             sportExported = true;
             persistSportMeta();
+            SportRecord record = loadSportRecord(
+                    sportSessionStartWallMs);
+            if (record != null) {
+                markSportRecordExported(record);
+            }
             sportStatusOverride = "已導出：" + where;
         } catch (Exception e) {
             sportStatusOverride = "導出失敗：" + e.getMessage();
         }
         renderSport();
+        renderSportHistory();
     }
 
-    private String buildGpx() {
+    /**
+     * Export one saved record. Exporting never deletes the record;
+     * the user deletes manually after exporting. Returns success.
+     */
+    private boolean exportSportRecord(SportRecord record, boolean gpx,
+                                      boolean report) {
+        SportPointData data = loadSportRecordPoints(record);
+        if (data == null) {
+            if (report) {
+                sportStatusOverride = "讀唔到呢段記錄嘅數據，導出失敗。";
+                renderSport();
+            }
+            return false;
+        }
+        String name = sportFileBaseName(record.id)
+                + (gpx ? ".gpx" : ".csv");
+        String content = gpx
+                ? buildGpx(data.points, data.segments, data.altitudes)
+                : buildCsv(data.points, data.distances, data.segments,
+                        data.altitudes);
+        try {
+            String where = writeSportExportFile(name, content,
+                    gpx ? "application/gpx+xml" : "text/csv");
+            markSportRecordExported(record);
+            if (record.id == sportSessionStartWallMs) {
+                sportExported = true;
+                persistSportMeta();
+            }
+            if (report) {
+                sportStatusOverride = "已導出：" + where
+                        + "（記錄保留，要刪自己撳刪除）";
+                renderSport();
+                renderSportHistory();
+            }
+            return true;
+        } catch (Exception e) {
+            if (report) {
+                sportStatusOverride = "導出失敗：" + e.getMessage();
+                renderSport();
+            }
+            return false;
+        }
+    }
+
+    private void exportAllSportHistory(boolean gpx) {
+        List<SportRecord> records = loadSportHistory();
+        if (records.isEmpty()) {
+            sportStatusOverride = "未有已保存記錄，冇嘢導出。";
+            renderSport();
+            return;
+        }
+        int ok = 0;
+        for (SportRecord record : records) {
+            if (exportSportRecord(record, gpx, false)) {
+                ok++;
+            }
+        }
+        sportStatusOverride = "已一次過導出 " + ok + "/"
+                + records.size() + " 段記錄（"
+                + (gpx ? "GPX" : "CSV")
+                + "）去下載/kk-tools；記錄保留，導出完自己人手刪除。";
+        renderSport();
+        renderSportHistory();
+    }
+
+    /**
+     * Tap a saved record: hand its GPX to a map/GPX app to show the
+     * route. Served from cache via GpxProvider so no export file is
+     * left behind. Note Google Maps itself generally does not render
+     * GPX routes from VIEW intents; this needs an installed app that
+     * handles GPX (Google Earth, OsmAnd, GPX viewers...).
+     */
+    private void openSportRecordRoute(SportRecord record) {
+        SportPointData data = loadSportRecordPoints(record);
+        if (data == null) {
+            sportStatusOverride = "讀唔到呢段記錄嘅數據，開唔到路線。";
+            renderSport();
+            return;
+        }
+        try {
+            File dir = new File(getCacheDir(), "gpx");
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            String name = sportFileBaseName(record.id) + ".gpx";
+            File file = new File(dir, name);
+            try (OutputStream out = new FileOutputStream(file)) {
+                out.write(buildGpx(data.points, data.segments,
+                        data.altitudes)
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            Uri uri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(GpxProvider.AUTHORITY)
+                    .appendPath(name)
+                    .build();
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/gpx+xml");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (android.content.ActivityNotFoundException e) {
+            sportStatusOverride = "未有可以開啟 GPX 路線嘅地圖 app，"
+                    + "可以先導出 GPX 再用其他 app 開。";
+            renderSport();
+        } catch (Exception e) {
+            sportStatusOverride = "開唔到路線：" + e.getMessage()
+                    + "。可以先導出 GPX 再用其他 app 開。";
+            renderSport();
+        }
+    }
+
+    private String buildGpx(List<Location> points,
+                            List<Integer> segments,
+                            List<Double> altitudes) {
         SimpleDateFormat iso = new SimpleDateFormat(
                 "yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
         iso.setTimeZone(TimeZone.getTimeZone("UTC"));
@@ -2771,8 +3281,8 @@ public class MainActivity extends Activity {
                 .append("xmlns=\"http://www.topografix.com/GPX/1/1\">\n");
         sb.append("<trk><name>運動記錄</name>");
         int openSegment = -1;
-        for (int i = 0; i < sportPoints.size(); i++) {
-            int segment = sportPointSegments.get(i);
+        for (int i = 0; i < points.size(); i++) {
+            int segment = segments.get(i);
             if (segment != openSegment) {
                 if (openSegment != -1) {
                     sb.append("</trkseg>");
@@ -2780,11 +3290,11 @@ public class MainActivity extends Activity {
                 sb.append("\n<trkseg>\n");
                 openSegment = segment;
             }
-            Location loc = sportPoints.get(i);
+            Location loc = points.get(i);
             sb.append(String.format(Locale.US,
                     "<trkpt lat=\"%.7f\" lon=\"%.7f\">",
                     loc.getLatitude(), loc.getLongitude()));
-            double alt = sportPointAltitudes.get(i);
+            double alt = altitudes.get(i);
             if (!Double.isNaN(alt)) {
                 sb.append(String.format(Locale.US, "<ele>%.1f</ele>", alt));
             }
@@ -2798,15 +3308,18 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
-    private String buildCsv() {
+    private String buildCsv(List<Location> points,
+                            List<Double> distances,
+                            List<Integer> segments,
+                            List<Double> altitudes) {
         SimpleDateFormat fmt = new SimpleDateFormat(
                 "yyyy-MM-dd HH:mm:ss", Locale.US);
         StringBuilder sb = new StringBuilder();
         sb.append("time,latitude,longitude,altitude_m,speed_kmh,")
                 .append("distance_m,segment\n");
-        for (int i = 0; i < sportPoints.size(); i++) {
-            Location loc = sportPoints.get(i);
-            double alt = sportPointAltitudes.get(i);
+        for (int i = 0; i < points.size(); i++) {
+            Location loc = points.get(i);
+            double alt = altitudes.get(i);
             sb.append(fmt.format(new Date(loc.getTime()))).append(',')
                     .append(String.format(Locale.US, "%.7f,%.7f,",
                             loc.getLatitude(), loc.getLongitude()))
@@ -2818,9 +3331,9 @@ public class MainActivity extends Activity {
                                     loc.getSpeed() * 3.6) : "")
                     .append(',')
                     .append(String.format(Locale.US, "%.1f",
-                            sportPointDistances.get(i)))
+                            distances.get(i)))
                     .append(',')
-                    .append(sportPointSegments.get(i))
+                    .append(segments.get(i))
                     .append('\n');
         }
         return sb.toString();

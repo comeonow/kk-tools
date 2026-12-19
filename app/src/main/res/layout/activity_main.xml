@@ -1548,9 +1548,50 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="16dp"
-                    android:text="記錄期間可以鎖屏或者切去其他 app，會繼續記錄，通知欄會顯示里程同時間，仲可以直接暫停／完成。坡度用最近約 50 米距離嘅海拔變化計；海拔係 GPS 橢球高（支援嘅機用海拔）。導出檔案存去下載資料夾嘅 kk-tools 入面。"
+                    android:text="記錄期間可以鎖屏或者切去其他 app，會繼續記錄，通知欄會顯示里程同時間，仲可以直接暫停／完成。坡度用最近約 50 米距離嘅海拔變化計；海拔係 GPS 橢球高（支援嘅機用海拔）。完成嘅記錄會自動保存喺下面，之後可以一次過導出，導出完自己人手刪除；撳一段記錄可以用地圖/GPX app 睇條路線。導出檔案存去下載資料夾嘅 kk-tools 入面。"
                     android:textColor="@color/md_on_surface_variant"
                     android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="24dp"
+                    android:text="已保存記錄"
+                    android:textColor="@color/md_on_surface"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/sportExportAllGpxButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="一次過導出全部 GPX"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp" />
+
+                <Button
+                    android:id="@+id/sportExportAllCsvButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_button_primary"
+                    android:minHeight="48dp"
+                    android:stateListAnimator="@null"
+                    android:text="一次過導出全部 CSV"
+                    android:textAllCaps="false"
+                    android:textColor="@color/md_on_primary"
+                    android:textSize="15sp" />
+
+                <LinearLayout
+                    android:id="@+id/sportHistoryRows"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
             </LinearLayout>
         </LinearLayout>
 

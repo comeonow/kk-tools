@@ -21,7 +21,7 @@ sed 's|<manifest |<manifest package="com.kwok.trialapp" |' \
     --manifest "$WORK/AndroidManifest.xml" \
     --java "$WORK/gen" \
     --min-sdk-version 26 --target-sdk-version 34 \
-    --version-code 24 --version-name 1.23 \
+    --version-code 25 --version-name 1.24 \
     "$WORK/compiled.zip"
 
 javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR" \
