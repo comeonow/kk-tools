@@ -468,7 +468,7 @@ public class MainActivity extends Activity {
     private boolean twRateManual;
     private boolean twSyncing;
     private boolean twRateFetching;
-    private boolean twWeatherFetching;
+    private int twWeatherRequestSeq;
     private String twCityName = "台北";
     private double twCityLat = 25.0330;
     private double twCityLon = 121.5654;
@@ -2295,6 +2295,9 @@ public class MainActivity extends Activity {
     }
 
     private void fetchTaiwanRate(boolean userRequested) {
+        if (!userRequested && twRateManual) {
+            return; // keep the user's manual rate until they tap 更新匯率
+        }
         if (twRateFetching) {
             return;
         }
@@ -2371,10 +2374,7 @@ public class MainActivity extends Activity {
     }
 
     private void fetchTaiwanWeather() {
-        if (twWeatherFetching) {
-            return;
-        }
-        twWeatherFetching = true;
+        final int requestSeq = ++twWeatherRequestSeq;
         final String city = twCityName;
         final double lat = twCityLat;
         final double lon = twCityLon;
@@ -2402,24 +2402,26 @@ public class MainActivity extends Activity {
                         city, temp, weatherCodeText(code), min, max,
                         rain >= 0 ? "，落雨機會 " + rain + "%" : "");
                 mainHandler.post(() -> {
-                    twWeatherFetching = false;
                     getSharedPreferences("taiwan_tool", MODE_PRIVATE).edit()
-                            .putString("weather_text", text)
+                            .putString("weather_text_" + city, text)
                             .putLong("weather_time",
                                     System.currentTimeMillis())
                             .apply();
                     if (currentScreen == SCREEN_TAIWAN
+                            && requestSeq == twWeatherRequestSeq
                             && city.equals(twCityName)) {
                         twWeatherText.setText(text);
                     }
                 });
             } catch (Exception e) {
                 mainHandler.post(() -> {
-                    twWeatherFetching = false;
-                    if (currentScreen == SCREEN_TAIWAN) {
+                    if (currentScreen == SCREEN_TAIWAN
+                            && requestSeq == twWeatherRequestSeq
+                            && city.equals(twCityName)) {
                         SharedPreferences prefs = getSharedPreferences(
                                 "taiwan_tool", MODE_PRIVATE);
-                        String cached = prefs.getString("weather_text", "");
+                        String cached = prefs.getString(
+                                "weather_text_" + city, "");
                         twWeatherText.setText(cached.isEmpty()
                                 ? city + "天氣載入唔到（冇網絡？），"
                                         + "連網後撳更新天氣。"
