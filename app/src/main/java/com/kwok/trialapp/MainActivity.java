@@ -60,6 +60,7 @@ import android.os.StatFs;
 import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
@@ -75,6 +76,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -89,7 +91,9 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Method;
 import java.net.Inet4Address;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -104,6 +108,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+
+import org.json.JSONObject;
 
 public class MainActivity extends Activity {
 
@@ -174,6 +180,7 @@ public class MainActivity extends Activity {
     private static final int SCREEN_GPS = 11;
     private static final int SCREEN_SPORT = 12;
     private static final int SCREEN_SPORT_MAP = 13;
+    private static final int SCREEN_TAIWAN = 14;
     private static final String STATE_SCREEN = "currentScreen";
     private int currentScreen = SCREEN_HOME;
 
@@ -446,6 +453,25 @@ public class MainActivity extends Activity {
     private Button sportExportAllCsvButton;
     private LinearLayout sportHistoryRows;
     private View sportMapLayout;
+
+    // Taiwan travel tool
+    private View taiwanLayout;
+    private LinearLayout taiwanContainer;
+    private boolean taiwanBuilt;
+    private TextView twRateLabel;
+    private EditText twHkdInput;
+    private EditText twTwdInput;
+    private EditText twManualRateInput;
+    private TextView twWeatherText;
+    private double twRate;
+    private long twRateTimeMs;
+    private boolean twRateManual;
+    private boolean twSyncing;
+    private boolean twRateFetching;
+    private boolean twWeatherFetching;
+    private String twCityName = "台北";
+    private double twCityLat = 25.0330;
+    private double twCityLon = 121.5654;
     private TextView sportMapInfo;
     private FrameLayout sportMapContainer;
     private WebView sportMapWebView;
@@ -589,6 +615,8 @@ public class MainActivity extends Activity {
         sportMapLayout = findViewById(R.id.sportMapLayout);
         sportMapInfo = findViewById(R.id.sportMapInfo);
         sportMapContainer = findViewById(R.id.sportMapContainer);
+        taiwanLayout = findViewById(R.id.taiwanLayout);
+        taiwanContainer = findViewById(R.id.taiwanContainer);
         findViewById(R.id.bluetoothToolCard).setOnClickListener(v -> showBluetoothTool());
         findViewById(R.id.phoneBatteryToolCard).setOnClickListener(v -> showPhoneBatteryTool());
         findViewById(R.id.wifiToolCard).setOnClickListener(v -> showWifiTool());
@@ -601,6 +629,7 @@ public class MainActivity extends Activity {
         findViewById(R.id.magnetToolCard).setOnClickListener(v -> showMagnetTool());
         findViewById(R.id.gpsToolCard).setOnClickListener(v -> showGpsTool());
         findViewById(R.id.sportToolCard).setOnClickListener(v -> showSportTool());
+        findViewById(R.id.taiwanToolCard).setOnClickListener(v -> showTaiwanTool());
         findViewById(R.id.backButton).setOnClickListener(v -> showHome());
         findViewById(R.id.phoneBatteryBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.wifiBackButton).setOnClickListener(v -> showHome());
@@ -613,6 +642,7 @@ public class MainActivity extends Activity {
         findViewById(R.id.magnetBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.gpsBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.sportBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.taiwanBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.sportMapBackButton).setOnClickListener(
                 v -> showSportTool());
 
@@ -833,6 +863,9 @@ public class MainActivity extends Activity {
                 case SCREEN_GPS:
                     showGpsTool();
                     break;
+                case SCREEN_TAIWAN:
+                    showTaiwanTool();
+                    break;
                 case SCREEN_SPORT:
                 case SCREEN_SPORT_MAP:
                     // Map needs a record context; after recreation
@@ -885,6 +918,7 @@ public class MainActivity extends Activity {
         gpsLayout.setVisibility(View.GONE);
         sportLayout.setVisibility(View.GONE);
         sportMapLayout.setVisibility(View.GONE);
+        taiwanLayout.setVisibility(View.GONE);
         destroySportMapWebView();
     }
 
@@ -903,12 +937,13 @@ public class MainActivity extends Activity {
                 R.id.wifiToolCard, R.id.storageToolCard, R.id.levelToolCard,
                 R.id.flashlightToolCard, R.id.deviceToolCard,
                 R.id.screenTestToolCard, R.id.toneToolCard,
-                R.id.magnetToolCard, R.id.gpsToolCard, R.id.sportToolCard};
+                R.id.magnetToolCard, R.id.gpsToolCard, R.id.sportToolCard,
+                R.id.taiwanToolCard};
         int[] screens = {
                 SCREEN_BLUETOOTH, SCREEN_PHONE_BATTERY, SCREEN_WIFI,
                 SCREEN_STORAGE, SCREEN_LEVEL, SCREEN_FLASHLIGHT,
                 SCREEN_DEVICE, SCREEN_SCREEN_TEST, SCREEN_TONE,
-                SCREEN_MAGNET, SCREEN_GPS, SCREEN_SPORT};
+                SCREEN_MAGNET, SCREEN_GPS, SCREEN_SPORT, SCREEN_TAIWAN};
         for (int i = 0; i < cardIds.length; i++) {
             toolCards.add(findViewById(cardIds[i]));
             toolCardScreens.add(screens[i]);
@@ -1866,6 +1901,535 @@ public class MainActivity extends Activity {
             }
         });
     }
+
+    // ---------- Taiwan travel tool ----------
+
+    private void showTaiwanTool() {
+        currentScreen = SCREEN_TAIWAN;
+        markToolUsed(SCREEN_TAIWAN);
+        hideAllScreens();
+        taiwanLayout.setVisibility(View.VISIBLE);
+        if (!taiwanBuilt) {
+            buildTaiwanUi();
+            taiwanBuilt = true;
+        }
+        loadTaiwanRateFromCache();
+        updateTaiwanConversion(true);
+        fetchTaiwanRate(false);
+        fetchTaiwanWeather();
+    }
+
+    private LinearLayout twCard(String title) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundResource(R.drawable.bg_card);
+        card.setElevation(dp(1));
+        int pad = dp(20);
+        card.setPadding(pad, pad, pad, pad);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(16);
+        card.setLayoutParams(params);
+        TextView heading = new TextView(this);
+        heading.setText(title);
+        heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        heading.setTypeface(null, Typeface.BOLD);
+        heading.setTextColor(getColor(R.color.md_on_surface));
+        card.addView(heading);
+        taiwanContainer.addView(card);
+        return card;
+    }
+
+    private TextView twText(LinearLayout parent, String text, int sp,
+                            boolean variant) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        view.setTextColor(getColor(variant
+                ? R.color.md_on_surface_variant : R.color.md_on_surface));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(8);
+        view.setLayoutParams(params);
+        parent.addView(view);
+        return view;
+    }
+
+    private Button twButton(LinearLayout parent, String text) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setAllCaps(false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        button.setTextColor(getColor(R.color.md_on_primary));
+        button.setBackgroundResource(R.drawable.bg_button_primary);
+        button.setStateListAnimator(null);
+        button.setMinHeight(dp(48));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(12);
+        button.setLayoutParams(params);
+        parent.addView(button);
+        return button;
+    }
+
+    private EditText twInput(LinearLayout parent, String hint) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        input.setTextColor(getColor(R.color.md_on_surface));
+        input.setHintTextColor(getColor(R.color.md_on_surface_variant));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(8);
+        input.setLayoutParams(params);
+        parent.addView(input);
+        return input;
+    }
+
+    private void buildTaiwanUi() {
+        // --- Currency converter ---
+        LinearLayout fx = twCard("匯率換算 HKD ⇄ TWD");
+        twRateLabel = twText(fx, "匯率載入緊…", 14, true);
+        twText(fx, "港幣 HKD", 14, true);
+        twHkdInput = twInput(fx, "輸入港幣金額");
+        twText(fx, "新台幣 TWD", 14, true);
+        twTwdInput = twInput(fx, "輸入新台幣金額");
+        TextWatcher watcher = new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b,
+                                          int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (twSyncing) {
+                    return;
+                }
+                updateTaiwanConversion(s == twHkdInput.getText());
+            }
+        };
+        twHkdInput.addTextChangedListener(watcher);
+        twTwdInput.addTextChangedListener(watcher);
+        LinearLayout quick = new LinearLayout(this);
+        quick.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams quickParams =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        quickParams.topMargin = dp(12);
+        quick.setLayoutParams(quickParams);
+        fx.addView(quick);
+        String[] quickLabels = {"HK$100", "HK$500", "NT$100", "NT$1000"};
+        double[] quickValues = {100, 500, 100, 1000};
+        for (int i = 0; i < quickLabels.length; i++) {
+            Button chip = new Button(this);
+            chip.setText(quickLabels[i]);
+            chip.setAllCaps(false);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            chip.setTextColor(getColor(R.color.md_on_surface));
+            chip.setBackgroundResource(R.drawable.bg_card_clickable);
+            chip.setStateListAnimator(null);
+            chip.setMinHeight(dp(48));
+            LinearLayout.LayoutParams chipParams =
+                    new LinearLayout.LayoutParams(0,
+                            LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) {
+                chipParams.leftMargin = dp(8);
+            }
+            chip.setLayoutParams(chipParams);
+            final boolean isHkd = i < 2;
+            final double value = quickValues[i];
+            chip.setOnClickListener(v -> {
+                twSyncing = true;
+                if (isHkd) {
+                    twHkdInput.setText(formatAmount(value));
+                } else {
+                    twTwdInput.setText(formatAmount(value));
+                }
+                twSyncing = false;
+                updateTaiwanConversion(isHkd);
+            });
+            quick.addView(chip);
+        }
+        Button refreshRate = twButton(fx, "更新匯率");
+        refreshRate.setOnClickListener(v -> fetchTaiwanRate(true));
+        twText(fx, "手動匯率（1 HKD = ? TWD，冇網時用）", 14, true);
+        twManualRateInput = twInput(fx, "例如 4.23");
+        Button applyManual = twButton(fx, "用手動匯率");
+        applyManual.setOnClickListener(v -> applyManualTaiwanRate());
+
+        // --- Weather ---
+        LinearLayout weather = twCard("台灣天氣");
+        LinearLayout cities = new LinearLayout(this);
+        cities.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams citiesParams =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        citiesParams.topMargin = dp(12);
+        cities.setLayoutParams(citiesParams);
+        weather.addView(cities);
+        String[] cityNames = {"台北", "台中", "台南", "高雄"};
+        double[][] cityCoords = {
+                {25.0330, 121.5654}, {24.1372, 120.6869},
+                {22.9999, 120.2269}, {22.6203, 120.3120}};
+        for (int i = 0; i < cityNames.length; i++) {
+            Button chip = new Button(this);
+            chip.setText(cityNames[i]);
+            chip.setAllCaps(false);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            chip.setTextColor(getColor(R.color.md_on_surface));
+            chip.setBackgroundResource(R.drawable.bg_card_clickable);
+            chip.setStateListAnimator(null);
+            chip.setMinHeight(dp(48));
+            LinearLayout.LayoutParams chipParams =
+                    new LinearLayout.LayoutParams(0,
+                            LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) {
+                chipParams.leftMargin = dp(8);
+            }
+            chip.setLayoutParams(chipParams);
+            final int index = i;
+            chip.setOnClickListener(v -> {
+                twCityName = cityNames[index];
+                twCityLat = cityCoords[index][0];
+                twCityLon = cityCoords[index][1];
+                twWeatherText.setText(twCityName + "天氣載入緊…");
+                fetchTaiwanWeather();
+            });
+            cities.addView(chip);
+        }
+        twWeatherText = twText(weather, "台北天氣載入緊…", 16, false);
+        Button refreshWeather = twButton(weather, "更新天氣");
+        refreshWeather.setOnClickListener(v -> fetchTaiwanWeather());
+
+        // --- Practical info ---
+        LinearLayout info = twCard("實用資訊");
+        String[][] rows = {
+                {"緊急電話", "警察 110／消防救護 119／防疫專線 1922"},
+                {"港人求助", "香港入境處協助在外港人 +852 1868"},
+                {"電壓插頭", "110V 兩腳扁插（香港係 220V 三腳，要帶轉插；"
+                        + "手機充電器多數支援 100–240V，睇清楚標籤）"},
+                {"時區", "同香港一樣 UTC+8，唔使調錶"},
+                {"悠遊卡 EasyCard", "捷運、巴士、便利店、部分店舖都用到，"
+                        + "便利店同捷運站可買同增值，離境前可退卡（收手續費）"},
+                {"退稅", "同日同店消費滿 NT$2,000，憑護照喺店內或機場"
+                        + "辦退稅（部分店舖即場退，記得帶護照購物）"},
+                {"小費", "一般唔使俾小費；餐廳可能收 10% 服務費"},
+                {"便利店／ATM", "7-Eleven、全家周圍都有，可增值悠遊卡、"
+                        + "寄行李；ATM 提款多數收手續費，"
+                        + "銀聯／Visa／Mastercard 視乎銀行"},
+                {"捷運注意", "車廂同月台範圍唔可以飲食，違者罰款；"
+                        + "博愛座讓俾有需要嘅人"},
+                {"發票", "買嘢會俾統一發票，記得攞，"
+                        + "有機會中獎（兩個月開獎一次）"},
+        };
+        for (String[] row : rows) {
+            addInfoRow(info, row[0], row[1]);
+        }
+
+        // --- Mandarin phrases ---
+        LinearLayout phrases = twCard("國語常用句（撳一下複製）");
+        String[][] phraseRows = {
+                {"唔該／多謝", "謝謝", "xiè xie"},
+                {"幾多錢？", "多少錢？", "duō shǎo qián"},
+                {"埋單", "買單", "mǎi dān"},
+                {"廁所喺邊？", "請問洗手間在哪裡？", "qǐng wèn xǐ shǒu jiān zài nǎ lǐ"},
+                {"點去呢度？", "請問去這裡怎麼走？", "qǐng wèn qù zhè lǐ zěn me zǒu"},
+                {"唔食辣", "不要辣", "bú yào là"},
+                {"走冰", "去冰", "qù bīng"},
+                {"手搖飲品", "半糖少冰", "bàn táng shǎo bīng"},
+                {"甜度冰量", "全糖／半糖／少糖／微糖／無糖；"
+                        + "正常冰／少冰／微冰／去冰", ""},
+                {"唔使袋", "不用袋子，謝謝", "bú yòng dài zi, xiè xie"},
+                {"可唔可以刷卡？", "可以刷卡嗎？", "kě yǐ shuā kǎ ma"},
+                {"有冇素食？", "有素食嗎？", "yǒu sù shí ma"},
+                {"唔好意思，借過", "不好意思，借過一下", "bù hǎo yì si, jiè guò yí xià"},
+                {"幫我影張相", "可以幫我拍照嗎？", "kě yǐ bāng wǒ pāi zhào ma"},
+        };
+        for (String[] phrase : phraseRows) {
+            String label = phrase[0] + " → " + phrase[1]
+                    + (phrase[2].isEmpty() ? "" : "（" + phrase[2] + "）");
+            TextView row = twText(phrases, label, 15, false);
+            row.setBackgroundResource(R.drawable.bg_device);
+            int pad = dp(14);
+            row.setPadding(pad, pad, pad, pad);
+            row.setClickable(true);
+            row.setOnClickListener(v -> {
+                ClipboardManager clipboard = (ClipboardManager)
+                        getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(
+                            ClipData.newPlainText("phrase", phrase[1]));
+                    Toast.makeText(this, "已複製：" + phrase[1],
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+    }
+
+    private String formatAmount(double value) {
+        if (value == Math.floor(value)) {
+            return String.format(Locale.US, "%.0f", value);
+        }
+        return String.format(Locale.US, "%.2f", value);
+    }
+
+    private void loadTaiwanRateFromCache() {
+        SharedPreferences prefs =
+                getSharedPreferences("taiwan_tool", MODE_PRIVATE);
+        twRate = prefs.getFloat("rate", 0f);
+        twRateTimeMs = prefs.getLong("rate_time", 0);
+        twRateManual = prefs.getBoolean("rate_manual", false);
+        if (twRate <= 0) {
+            twRate = 4.23; // rough fallback until first fetch succeeds
+            twRateLabel.setText("未有匯率數據，暫用約 1 HKD = 4.23 TWD"
+                    + "（估算，連網後自動更新）");
+        } else {
+            updateTaiwanRateLabel();
+        }
+        if (twHkdInput.getText().toString().trim().isEmpty()
+                && twTwdInput.getText().toString().trim().isEmpty()) {
+            twSyncing = true;
+            twHkdInput.setText("100");
+            twSyncing = false;
+        }
+    }
+
+    private void updateTaiwanRateLabel() {
+        String when = twRateTimeMs > 0
+                ? new SimpleDateFormat("MM-dd HH:mm", Locale.US)
+                        .format(new Date(twRateTimeMs))
+                : "";
+        twRateLabel.setText(String.format(Locale.US,
+                "1 HKD = %.4f TWD（%s%s）", twRate,
+                twRateManual ? "手動匯率" : "即時匯率",
+                when.isEmpty() ? "" : "，" + when + " 更新"));
+    }
+
+    private void updateTaiwanConversion(boolean fromHkd) {
+        if (twRate <= 0) {
+            return;
+        }
+        twSyncing = true;
+        try {
+            if (fromHkd) {
+                double hkd = parseAmount(twHkdInput);
+                twTwdInput.setText(Double.isNaN(hkd) ? ""
+                        : formatAmount(hkd * twRate));
+            } else {
+                double twd = parseAmount(twTwdInput);
+                twHkdInput.setText(Double.isNaN(twd) ? ""
+                        : formatAmount(twd / twRate));
+            }
+        } finally {
+            twSyncing = false;
+        }
+    }
+
+    private double parseAmount(EditText input) {
+        try {
+            String text = input.getText().toString().trim();
+            if (text.isEmpty()) {
+                return Double.NaN;
+            }
+            double value = Double.parseDouble(text);
+            return value < 0 ? Double.NaN : value;
+        } catch (NumberFormatException e) {
+            return Double.NaN;
+        }
+    }
+
+    private void applyManualTaiwanRate() {
+        double manual = parseAmount(twManualRateInput);
+        if (Double.isNaN(manual) || manual <= 0 || manual > 100) {
+            Toast.makeText(this, "請輸入有效匯率，例如 4.23",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        twRate = manual;
+        twRateManual = true;
+        twRateTimeMs = System.currentTimeMillis();
+        getSharedPreferences("taiwan_tool", MODE_PRIVATE).edit()
+                .putFloat("rate", (float) twRate)
+                .putLong("rate_time", twRateTimeMs)
+                .putBoolean("rate_manual", true)
+                .apply();
+        updateTaiwanRateLabel();
+        updateTaiwanConversion(true);
+    }
+
+    private String fetchJson(String urlText) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection)
+                new URL(urlText).openConnection();
+        connection.setConnectTimeout(8000);
+        connection.setReadTimeout(8000);
+        connection.setRequestProperty("User-Agent", "kk-tools/1.28 (Android)");
+        try {
+            if (connection.getResponseCode() != 200) {
+                throw new Exception("HTTP " + connection.getResponseCode());
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(connection.getInputStream(),
+                            StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line);
+                }
+            }
+            return sb.toString();
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private void fetchTaiwanRate(boolean userRequested) {
+        if (twRateFetching) {
+            return;
+        }
+        twRateFetching = true;
+        new Thread(() -> {
+            try {
+                JSONObject json = new JSONObject(fetchJson(
+                        "https://open.er-api.com/v6/latest/HKD"));
+                double rate = json.getJSONObject("rates").getDouble("TWD");
+                if (rate <= 0 || rate > 100) {
+                    throw new Exception("bad rate");
+                }
+                mainHandler.post(() -> {
+                    twRateFetching = false;
+                    twRate = rate;
+                    twRateManual = false;
+                    twRateTimeMs = System.currentTimeMillis();
+                    getSharedPreferences("taiwan_tool", MODE_PRIVATE).edit()
+                            .putFloat("rate", (float) twRate)
+                            .putLong("rate_time", twRateTimeMs)
+                            .putBoolean("rate_manual", false)
+                            .apply();
+                    if (currentScreen == SCREEN_TAIWAN) {
+                        updateTaiwanRateLabel();
+                        updateTaiwanConversion(true);
+                    }
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> {
+                    twRateFetching = false;
+                    if (currentScreen == SCREEN_TAIWAN
+                            && (userRequested || twRateTimeMs == 0)) {
+                        twRateLabel.setText("匯率更新唔到（冇網絡？），"
+                                + "用緊" + (twRateManual ? "手動" : "上次")
+                                + String.format(Locale.US,
+                                        "匯率 1 HKD = %.4f TWD", twRate));
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String weatherCodeText(int code) {
+        switch (code) {
+            case 0:
+                return "晴天";
+            case 1:
+            case 2:
+                return "大致多雲";
+            case 3:
+                return "陰天";
+            case 45:
+            case 48:
+                return "有霧";
+            case 51:
+            case 53:
+            case 55:
+                return "毛毛雨";
+            case 61:
+            case 63:
+            case 65:
+                return "落雨";
+            case 80:
+            case 81:
+            case 82:
+                return "驟雨";
+            case 95:
+            case 96:
+            case 99:
+                return "雷暴";
+            default:
+                return "天氣代碼 " + code;
+        }
+    }
+
+    private void fetchTaiwanWeather() {
+        if (twWeatherFetching) {
+            return;
+        }
+        twWeatherFetching = true;
+        final String city = twCityName;
+        final double lat = twCityLat;
+        final double lon = twCityLon;
+        new Thread(() -> {
+            try {
+                String url = "https://api.open-meteo.com/v1/forecast"
+                        + "?latitude=" + lat + "&longitude=" + lon
+                        + "&current=temperature_2m,weather_code"
+                        + "&daily=temperature_2m_max,temperature_2m_min,"
+                        + "precipitation_probability_max"
+                        + "&timezone=Asia%2FTaipei&forecast_days=1";
+                JSONObject json = new JSONObject(fetchJson(url));
+                JSONObject current = json.getJSONObject("current");
+                JSONObject daily = json.getJSONObject("daily");
+                double temp = current.getDouble("temperature_2m");
+                int code = current.getInt("weather_code");
+                double max = daily.getJSONArray("temperature_2m_max")
+                        .getDouble(0);
+                double min = daily.getJSONArray("temperature_2m_min")
+                        .getDouble(0);
+                int rain = daily.getJSONArray(
+                        "precipitation_probability_max").optInt(0, -1);
+                String text = String.format(Locale.US,
+                        "%s：%.0f°C %s\n今日 %.0f–%.0f°C%s",
+                        city, temp, weatherCodeText(code), min, max,
+                        rain >= 0 ? "，落雨機會 " + rain + "%" : "");
+                mainHandler.post(() -> {
+                    twWeatherFetching = false;
+                    getSharedPreferences("taiwan_tool", MODE_PRIVATE).edit()
+                            .putString("weather_text", text)
+                            .putLong("weather_time",
+                                    System.currentTimeMillis())
+                            .apply();
+                    if (currentScreen == SCREEN_TAIWAN
+                            && city.equals(twCityName)) {
+                        twWeatherText.setText(text);
+                    }
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> {
+                    twWeatherFetching = false;
+                    if (currentScreen == SCREEN_TAIWAN) {
+                        SharedPreferences prefs = getSharedPreferences(
+                                "taiwan_tool", MODE_PRIVATE);
+                        String cached = prefs.getString("weather_text", "");
+                        twWeatherText.setText(cached.isEmpty()
+                                ? city + "天氣載入唔到（冇網絡？），"
+                                        + "連網後撳更新天氣。"
+                                : cached + "\n（上次數據，更新唔到）");
+                    }
+                });
+            }
+        }).start();
+    }
+
 
     // ---------- Shared row style (same look as phone battery rows) ----------
 

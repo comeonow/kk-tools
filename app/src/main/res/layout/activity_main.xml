@@ -401,6 +401,35 @@
                     android:textColor="@color/md_on_surface_variant"
                     android:textSize="14sp" />
             </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/taiwanToolCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:background="@drawable/bg_card_clickable"
+                android:clickable="true"
+                android:elevation="1dp"
+                android:focusable="true"
+                android:orientation="vertical"
+                android:padding="20dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="台灣旅行"
+                    android:textColor="@color/md_on_surface"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="匯率換算、台灣天氣、實用資訊、國語常用句"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="14sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Tool: Bluetooth battery -->
@@ -1638,6 +1667,43 @@
                 android:layout_height="560dp"
                 android:layout_marginTop="16dp"
                 android:background="#202124" />
+        </LinearLayout>
+
+
+        <!-- Tool: Taiwan travel -->
+        <LinearLayout
+            android:id="@+id/taiwanLayout"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <Button
+                android:id="@+id/taiwanBackButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@android:color/transparent"
+                android:minHeight="48dp"
+                android:paddingStart="0dp"
+                android:stateListAnimator="@null"
+                android:text="← 返回"
+                android:textAllCaps="false"
+                android:textColor="@color/md_primary"
+                android:textSize="15sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="台灣旅行"
+                android:textColor="@color/md_on_surface"
+                android:textSize="28sp" />
+
+            <LinearLayout
+                android:id="@+id/taiwanContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
         </LinearLayout>
 
     </LinearLayout>
