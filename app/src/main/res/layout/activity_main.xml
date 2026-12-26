@@ -1581,6 +1581,23 @@
                     android:textColor="@color/md_on_surface_variant"
                     android:textSize="13sp" />
 
+                <Switch
+                    android:id="@+id/sportBackupSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="20dp"
+                    android:minHeight="48dp"
+                    android:text="雲端備份運動紀錄"
+                    android:textColor="@color/md_on_surface"
+                    android:textSize="16sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="開：運動 GPS 紀錄會跟 Android 自動備份上你嘅 Google 帳戶，換新機時亦會轉移過去。關（預設）：紀錄只留喺呢部手機，唔備份、唔轉移。改設定嗰陣現有紀錄會自動搬去啱嘅位置。"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textSize="13sp" />
+
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

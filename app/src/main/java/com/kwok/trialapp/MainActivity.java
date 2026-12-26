@@ -75,6 +75,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.webkit.WebResourceRequest;
@@ -452,6 +453,7 @@ public class MainActivity extends Activity {
     private Button sportExportAllGpxButton;
     private Button sportExportAllCsvButton;
     private LinearLayout sportHistoryRows;
+    private Switch sportBackupSwitch;
     private View sportMapLayout;
 
     // Taiwan travel tool
@@ -803,6 +805,11 @@ public class MainActivity extends Activity {
                 v -> exportAllSportHistory(true));
         sportExportAllCsvButton.setOnClickListener(
                 v -> exportAllSportHistory(false));
+        sportBackupSwitch = findViewById(R.id.sportBackupSwitch);
+        sportBackupSwitch.setChecked(sportBackupEnabled());
+        sportBackupSwitch.setOnCheckedChangeListener(
+                (buttonView, isChecked) ->
+                        onSportBackupToggled(isChecked));
         sportCallback = new SportService.ActionCallback() {
             @Override
             public void onPauseResume() {
@@ -815,6 +822,10 @@ public class MainActivity extends Activity {
             }
         };
         SportService.callback = sportCallback;
+        // Records must sit in the root the backup toggle selects
+        // before the session is restored (upgrade migration and
+        // half-finished toggle moves merge here, newer copy wins).
+        reconcileSportStorage();
         restoreSportSession();
 
         initHomeToolList();
@@ -1143,6 +1154,9 @@ public class MainActivity extends Activity {
         markToolUsed(SCREEN_SPORT);
         hideAllScreens();
         sportLayout.setVisibility(View.VISIBLE);
+        if (sportBackupSwitch != null) {
+            sportBackupSwitch.setChecked(sportBackupEnabled());
+        }
         renderSport();
         renderSportHistory();
     }
@@ -2652,17 +2666,85 @@ public class MainActivity extends Activity {
     // Session persistence: sport_session.meta (small state file,
     // rewritten on state changes / periodically while recording) plus
     // sport_points.csv (one appended line per accepted point) in the
-    // app-private files dir. This lets a recording survive process
+    // app-private storage dir. This lets a recording survive process
     // death, swipe-away, crash and Activity recreation; on relaunch a
     // recording session auto-resumes (with a segment break), a paused
     // or finished session is restored as-is for resume/export.
+    //
+    // Cloud backup toggle: backup rules XML is static, so the choice
+    // is implemented by storage location. OFF (default) keeps records
+    // in getNoBackupFilesDir(), which Android never backs up or
+    // transfers; ON keeps them in getFilesDir(), which Auto Backup
+    // and device transfer include. Toggling moves the files (see
+    // SportStorage); reconcile also runs at startup so upgrades from
+    // versions that stored records in filesDir, and any half-finished
+    // move, self-heal.
+
+    private boolean sportBackupEnabled() {
+        return getSharedPreferences("sport_settings", MODE_PRIVATE)
+                .getBoolean("cloud_backup", false);
+    }
+
+    private File sportStorageDir() {
+        return sportBackupEnabled()
+                ? getFilesDir() : getNoBackupFilesDir();
+    }
+
+    private File sportOtherStorageDir() {
+        return sportBackupEnabled()
+                ? getNoBackupFilesDir() : getFilesDir();
+    }
+
+    /** Merge records from the non-selected root into the selected. */
+    private boolean reconcileSportStorage() {
+        return SportStorage.reconcile(sportStorageDir(),
+                sportOtherStorageDir());
+    }
+
+    private void onSportBackupToggled(boolean enabled) {
+        if (enabled == sportBackupEnabled()) {
+            return;
+        }
+        if (sportState == SPORT_RECORDING) {
+            // Points are being appended by path; moving files now
+            // would split the recording across both roots.
+            sportBackupSwitch.setChecked(!enabled);
+            Toast.makeText(this,
+                    "記錄緊，暫停或者完成之後先可以改備份設定。",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        getSharedPreferences("sport_settings", MODE_PRIVATE).edit()
+                .putBoolean("cloud_backup", enabled).apply();
+        if (!reconcileSportStorage()) {
+            // Roll back: restore the old choice and merge everything
+            // back into the old root so nothing stays split.
+            getSharedPreferences("sport_settings", MODE_PRIVATE).edit()
+                    .putBoolean("cloud_backup", !enabled).apply();
+            reconcileSportStorage();
+            sportBackupSwitch.setChecked(!enabled);
+            Toast.makeText(this,
+                    "搬唔到運動紀錄，備份設定維持不變。",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (sportState == SPORT_PAUSED
+                || sportState == SPORT_FINISHED) {
+            persistSportMeta();
+        }
+        renderSportHistory();
+        Toast.makeText(this, enabled
+                ? "運動紀錄會跟 Android 備份上雲端／轉去新機。"
+                : "運動紀錄只會留喺呢部手機，唔會備份。",
+                Toast.LENGTH_LONG).show();
+    }
 
     private File sportMetaFile() {
-        return new File(getFilesDir(), "sport_session.meta");
+        return new File(sportStorageDir(), "sport_session.meta");
     }
 
     private File sportPointsFile() {
-        return new File(getFilesDir(), "sport_points.csv");
+        return new File(sportStorageDir(), "sport_points.csv");
     }
 
     private String buildSportMeta(int state, long elapsedMs,
@@ -2772,7 +2854,7 @@ public class MainActivity extends Activity {
     }
 
     private File sportHistoryDir() {
-        return new File(getFilesDir(), "sport_history");
+        return new File(sportStorageDir(), "sport_history");
     }
 
     private File sportHistoryMetaFile(long id) {

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pre-Android 12 equivalent of data_extraction_rules.xml:
+     no exclusions. Sport records are kept out of backup by living
+     in the no-backup files dir unless the user enables
+     「雲端備份運動紀錄」, which moves them into the regular files
+     dir where backup includes them. -->
+<full-backup-content/>

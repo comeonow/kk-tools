@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Everything in the regular files dir backs up / transfers,
+     including sport GPS records when the user turns on
+     「雲端備份運動紀錄」. With the toggle off (default) the records
+     live in the no-backup files dir instead, which Android never
+     backs up or transfers regardless of these rules, so no
+     exclusions are listed here. -->
+<data-extraction-rules>
+    <cloud-backup/>
+    <device-transfer/>
+</data-extraction-rules>
