@@ -20,7 +20,10 @@ import android.content.SharedPreferences;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -32,11 +35,19 @@ import android.hardware.SensorManager;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
+import android.database.Cursor;
+import android.util.Size;
 import android.location.GnssStatus;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.net.ConnectivityManager;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
 import android.net.Uri;
 import android.net.DhcpInfo;
 import android.net.LinkAddress;
@@ -47,10 +58,19 @@ import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
+import android.nfc.NdefMessage;
+import android.nfc.NdefRecord;
+import android.nfc.NfcAdapter;
+import android.nfc.Tag;
+import android.nfc.tech.IsoDep;
+import android.nfc.tech.Ndef;
+import android.nfc.tech.NdefFormatable;
+import android.nfc.tech.NfcA;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.Bundle;
 import android.os.BatteryManager;
 import android.os.Environment;
@@ -59,6 +79,12 @@ import android.os.Looper;
 import android.os.StatFs;
 import android.os.SystemClock;
 import android.provider.MediaStore;
+import android.content.ContentUris;
+import android.telephony.SignalStrength;
+import android.telephony.TelephonyManager;
+import android.view.Display;
+import android.widget.ScrollView;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -85,8 +111,10 @@ import android.webkit.WebViewClient;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -108,6 +136,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.security.MessageDigest;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.json.JSONObject;
@@ -116,6 +146,7 @@ public class MainActivity extends Activity {
 
     private static final int REQ_BLUETOOTH = 1001;
     private static final int REQ_LOCATION = 1002;
+    private static final int REQ_MEDIA = 1003;
 
     // Hidden BluetoothDevice battery broadcast (no public constant).
     private static final String ACTION_BATTERY_LEVEL_CHANGED =
@@ -182,6 +213,10 @@ public class MainActivity extends Activity {
     private static final int SCREEN_SPORT = 12;
     private static final int SCREEN_SPORT_MAP = 13;
     private static final int SCREEN_TAIWAN = 14;
+    private static final int SCREEN_NFC = 15;
+    private static final int SCREEN_APPS = 16;
+    private static final int SCREEN_STORAGE_ANALYSIS = 17;
+    private static final int SCREEN_HARDWARE = 18;
     private static final String STATE_SCREEN = "currentScreen";
     private int currentScreen = SCREEN_HOME;
 
@@ -474,6 +509,80 @@ public class MainActivity extends Activity {
     private String twCityName = "台北";
     private double twCityLat = 25.0330;
     private double twCityLon = 121.5654;
+
+    // NFC reader tool. Reader mode is only on while the page is
+    // open and the activity resumed, so scans land here instead of
+    // triggering other apps. Last result stays on the page.
+    private View nfcLayout;
+    private TextView nfcStatus;
+    private LinearLayout nfcRows;
+    private Button nfcCopyUidButton;
+    private Button nfcSettingsButton;
+    private NfcAdapter nfcAdapter;
+    private boolean nfcReaderActive;
+    private String lastNfcUid;
+    // True while the status line shows an off/error message, so
+    // re-arming the reader replaces it instead of leaving it stale
+    // (the last-scan message is otherwise kept across resumes).
+    private boolean nfcStatusNeedsReset;
+    private BroadcastReceiver nfcStateReceiver;
+    private boolean nfcStateReceiverRegistered;
+
+    // Apps / storage analysis / hardware detail tools (v1.32).
+    // Lists load on background threads; a generation counter makes
+    // late results from an earlier load harmless.
+    private View appsLayout;
+    private LinearLayout appsContainer;
+    private boolean appsBuilt;
+    private TextView appsStatus;
+    private EditText appsSearchInput;
+    private Button appsSortButton;
+    private Button appsFilterButton;
+    private LinearLayout appsRows;
+    private final List<AppEntry> appEntries = new ArrayList<>();
+    private boolean appsSortBySize;
+    private int appsFilter; // 0 all, 1 user, 2 system
+    private int appsLoadGeneration;
+    private boolean appsLoading;
+
+    private View storageAnalysisLayout;
+    private LinearLayout storageAnalysisContainer;
+    private boolean storageAnalysisBuilt;
+    private TextView saStatus;
+    private Button saPermissionButton;
+    private Button saDupButton;
+    private Button saDupCancelButton;
+    private TextView saDupStatus;
+    private LinearLayout saRows;
+    private LinearLayout saDupRows;
+    private final List<MediaEntry> mediaEntries = new ArrayList<>();
+    private int saLoadGeneration;
+    private boolean saLoading;
+    private volatile boolean dupScanCancelled;
+    private boolean dupScanning;
+
+    private View hardwareLayout;
+    private LinearLayout hardwareContainer;
+    private TextView hardwareGpuRow;
+    private String hardwareGpuText; // cached after first EGL probe
+
+    private static class AppEntry {
+        String label;
+        String packageName;
+        String versionName;
+        long apkBytes;
+        boolean system;
+        boolean hasLauncher;
+    }
+
+    private static class MediaEntry {
+        long id;
+        String name;
+        long size;
+        String mime;
+        long modifiedSec;
+        int mediaType;
+    }
     private TextView sportMapInfo;
     private FrameLayout sportMapContainer;
     private WebView sportMapWebView;
@@ -619,6 +728,14 @@ public class MainActivity extends Activity {
         sportMapContainer = findViewById(R.id.sportMapContainer);
         taiwanLayout = findViewById(R.id.taiwanLayout);
         taiwanContainer = findViewById(R.id.taiwanContainer);
+        nfcLayout = findViewById(R.id.nfcLayout);
+        appsLayout = findViewById(R.id.appsLayout);
+        appsContainer = findViewById(R.id.appsContainer);
+        storageAnalysisLayout = findViewById(R.id.storageAnalysisLayout);
+        storageAnalysisContainer =
+                findViewById(R.id.storageAnalysisContainer);
+        hardwareLayout = findViewById(R.id.hardwareLayout);
+        hardwareContainer = findViewById(R.id.hardwareContainer);
         findViewById(R.id.bluetoothToolCard).setOnClickListener(v -> showBluetoothTool());
         findViewById(R.id.phoneBatteryToolCard).setOnClickListener(v -> showPhoneBatteryTool());
         findViewById(R.id.wifiToolCard).setOnClickListener(v -> showWifiTool());
@@ -632,6 +749,12 @@ public class MainActivity extends Activity {
         findViewById(R.id.gpsToolCard).setOnClickListener(v -> showGpsTool());
         findViewById(R.id.sportToolCard).setOnClickListener(v -> showSportTool());
         findViewById(R.id.taiwanToolCard).setOnClickListener(v -> showTaiwanTool());
+        findViewById(R.id.nfcToolCard).setOnClickListener(v -> showNfcTool());
+        findViewById(R.id.appsToolCard).setOnClickListener(v -> showAppsTool());
+        findViewById(R.id.storageAnalysisToolCard)
+                .setOnClickListener(v -> showStorageAnalysisTool());
+        findViewById(R.id.hardwareToolCard)
+                .setOnClickListener(v -> showHardwareTool());
         findViewById(R.id.backButton).setOnClickListener(v -> showHome());
         findViewById(R.id.phoneBatteryBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.wifiBackButton).setOnClickListener(v -> showHome());
@@ -645,6 +768,12 @@ public class MainActivity extends Activity {
         findViewById(R.id.gpsBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.sportBackButton).setOnClickListener(v -> showHome());
         findViewById(R.id.taiwanBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.nfcBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.appsBackButton).setOnClickListener(v -> showHome());
+        findViewById(R.id.storageAnalysisBackButton)
+                .setOnClickListener(v -> showHome());
+        findViewById(R.id.hardwareBackButton)
+                .setOnClickListener(v -> showHome());
         findViewById(R.id.sportMapBackButton).setOnClickListener(
                 v -> showSportTool());
 
@@ -834,6 +963,15 @@ public class MainActivity extends Activity {
         magnetStrength = findViewById(R.id.magnetStrength);
         magnetAxes = findViewById(R.id.magnetAxes);
 
+        nfcStatus = findViewById(R.id.nfcStatus);
+        nfcRows = findViewById(R.id.nfcRows);
+        nfcCopyUidButton = findViewById(R.id.nfcCopyUidButton);
+        nfcSettingsButton = findViewById(R.id.nfcSettingsButton);
+        // Null on phones without NFC hardware; every use checks.
+        nfcAdapter = NfcAdapter.getDefaultAdapter(this);
+        nfcCopyUidButton.setOnClickListener(v -> copyNfcUid());
+        nfcSettingsButton.setOnClickListener(v -> openNfcSettings());
+
         registerBluetoothReceiver();
         registerPhoneBatteryReceiver();
 
@@ -877,6 +1015,18 @@ public class MainActivity extends Activity {
                 case SCREEN_TAIWAN:
                     showTaiwanTool();
                     break;
+                case SCREEN_NFC:
+                    showNfcTool();
+                    break;
+                case SCREEN_APPS:
+                    showAppsTool();
+                    break;
+                case SCREEN_STORAGE_ANALYSIS:
+                    showStorageAnalysisTool();
+                    break;
+                case SCREEN_HARDWARE:
+                    showHardwareTool();
+                    break;
                 case SCREEN_SPORT:
                 case SCREEN_SPORT_MAP:
                     // Map needs a record context; after recreation
@@ -915,6 +1065,10 @@ public class MainActivity extends Activity {
         stopGps();
         stopTone();
         exitColorTest();
+        disableNfcReader();
+        // Leaving the page stops a duplicate scan: hashing can run
+        // for minutes and must not burn battery in the background.
+        cancelDuplicateScan();
         homeLayout.setVisibility(View.GONE);
         bluetoothLayout.setVisibility(View.GONE);
         phoneBatteryLayout.setVisibility(View.GONE);
@@ -930,6 +1084,10 @@ public class MainActivity extends Activity {
         sportLayout.setVisibility(View.GONE);
         sportMapLayout.setVisibility(View.GONE);
         taiwanLayout.setVisibility(View.GONE);
+        nfcLayout.setVisibility(View.GONE);
+        appsLayout.setVisibility(View.GONE);
+        storageAnalysisLayout.setVisibility(View.GONE);
+        hardwareLayout.setVisibility(View.GONE);
         destroySportMapWebView();
     }
 
@@ -949,12 +1107,16 @@ public class MainActivity extends Activity {
                 R.id.flashlightToolCard, R.id.deviceToolCard,
                 R.id.screenTestToolCard, R.id.toneToolCard,
                 R.id.magnetToolCard, R.id.gpsToolCard, R.id.sportToolCard,
-                R.id.taiwanToolCard};
+                R.id.taiwanToolCard, R.id.nfcToolCard,
+                R.id.appsToolCard, R.id.storageAnalysisToolCard,
+                R.id.hardwareToolCard};
         int[] screens = {
                 SCREEN_BLUETOOTH, SCREEN_PHONE_BATTERY, SCREEN_WIFI,
                 SCREEN_STORAGE, SCREEN_LEVEL, SCREEN_FLASHLIGHT,
                 SCREEN_DEVICE, SCREEN_SCREEN_TEST, SCREEN_TONE,
-                SCREEN_MAGNET, SCREEN_GPS, SCREEN_SPORT, SCREEN_TAIWAN};
+                SCREEN_MAGNET, SCREEN_GPS, SCREEN_SPORT, SCREEN_TAIWAN,
+                SCREEN_NFC, SCREEN_APPS, SCREEN_STORAGE_ANALYSIS,
+                SCREEN_HARDWARE};
         for (int i = 0; i < cardIds.length; i++) {
             toolCards.add(findViewById(cardIds[i]));
             toolCardScreens.add(screens[i]);
@@ -1161,6 +1323,56 @@ public class MainActivity extends Activity {
         renderSportHistory();
     }
 
+    private void showNfcTool() {
+        currentScreen = SCREEN_NFC;
+        markToolUsed(SCREEN_NFC);
+        hideAllScreens();
+        nfcLayout.setVisibility(View.VISIBLE);
+        // If this ran from onCreate (screen restore) reader mode
+        // may not stick yet; onResume re-enables it.
+        startNfcReader();
+    }
+
+    private void showAppsTool() {
+        currentScreen = SCREEN_APPS;
+        markToolUsed(SCREEN_APPS);
+        hideAllScreens();
+        appsLayout.setVisibility(View.VISIBLE);
+        if (!appsBuilt) {
+            buildAppsUi();
+            appsBuilt = true;
+        }
+        if (appEntries.isEmpty() && !appsLoading) {
+            loadApps();
+        } else {
+            renderApps();
+        }
+    }
+
+    private void showStorageAnalysisTool() {
+        currentScreen = SCREEN_STORAGE_ANALYSIS;
+        markToolUsed(SCREEN_STORAGE_ANALYSIS);
+        hideAllScreens();
+        storageAnalysisLayout.setVisibility(View.VISIBLE);
+        if (!storageAnalysisBuilt) {
+            buildStorageAnalysisUi();
+            storageAnalysisBuilt = true;
+        }
+        if (mediaEntries.isEmpty() && !saLoading) {
+            loadStorageAnalysis();
+        } else {
+            renderStorageAnalysis();
+        }
+    }
+
+    private void showHardwareTool() {
+        currentScreen = SCREEN_HARDWARE;
+        markToolUsed(SCREEN_HARDWARE);
+        hideAllScreens();
+        hardwareLayout.setVisibility(View.VISIBLE);
+        renderHardware();
+    }
+
     @Override
     public void onBackPressed() {
         if (colorTestOverlay != null) {
@@ -1177,6 +1389,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        registerNfcStateReceiver();
         if (bluetoothLayout.getVisibility() == View.VISIBLE
                 && hasBluetoothPermission()) {
             // Returning to the app: allow one fresh BLE battery attempt
@@ -1206,6 +1419,23 @@ public class MainActivity extends Activity {
             registerMagnet();
         } else if (currentScreen == SCREEN_GPS) {
             startGps();
+        } else if (currentScreen == SCREEN_NFC) {
+            // Also re-checks NFC on/off, e.g. returning from the
+            // system NFC settings page.
+            startNfcReader();
+        } else if (currentScreen == SCREEN_APPS && appsBuilt
+                && !appEntries.isEmpty() && !appsLoading) {
+            // Returning from uninstall / app settings: the list
+            // may have changed underneath us.
+            loadApps();
+        } else if (currentScreen == SCREEN_STORAGE_ANALYSIS
+                && storageAnalysisBuilt && !mediaEntries.isEmpty()
+                && !saLoading) {
+            loadStorageAnalysis();
+        } else if (currentScreen == SCREEN_HARDWARE) {
+            // Frequency / thermal / uptime / signal go stale while
+            // backgrounded; re-read them on return.
+            renderHardware();
         }
     }
 
@@ -1226,6 +1456,9 @@ public class MainActivity extends Activity {
         stopGps();
         stopTone();
         exitColorTest();
+        disableNfcReader();
+        cancelDuplicateScan();
+        unregisterNfcStateReceiver();
         super.onPause();
     }
 
@@ -1264,6 +1497,11 @@ public class MainActivity extends Activity {
         unregisterMagnet();
         stopTone();
         exitColorTest();
+        disableNfcReader();
+        // Background loaders must not post into a dead Activity.
+        appsLoadGeneration++;
+        saLoadGeneration++;
+        cancelDuplicateScan();
         // Sport: never leave an orphaned recording running on a dead
         // Activity. Freeze a live recording as paused and persist it;
         // relaunch restores it for resume/export. (Process death
@@ -1560,6 +1798,12 @@ public class MainActivity extends Activity {
             // Sport start/resume waits on this result regardless of
             // which screen is showing now.
             onSportPermissionResult();
+        } else if (requestCode == REQ_MEDIA) {
+            // Granted or not, reload: with permission the full
+            // media set shows, without it only what is accessible.
+            if (currentScreen == SCREEN_STORAGE_ANALYSIS) {
+                loadStorageAnalysis();
+            }
         }
     }
 
@@ -2466,6 +2710,403 @@ public class MainActivity extends Activity {
     }
 
 
+    // ---------- NFC reader ----------
+
+    // Reader mode (not foreground dispatch): while this page is
+    // open, scans come here instead of launching other apps.
+    // No FLAG_READER_SKIP_NDEF_CHECK, so the platform still does
+    // the NDEF check and caches any NDEF message on the tag.
+    // Toggling NFC from quick settings does not pause the activity
+    // (the shade is only an overlay), so onResume alone would leave
+    // the page showing a stale on/off state with reader mode dead
+    // or never re-armed. Listen for adapter state changes while
+    // resumed; returning from the settings page is covered by
+    // onResume calling startNfcReader() again.
+    private void registerNfcStateReceiver() {
+        if (nfcAdapter == null || nfcStateReceiverRegistered) {
+            return;
+        }
+        if (nfcStateReceiver == null) {
+            nfcStateReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    int state = intent.getIntExtra(
+                            NfcAdapter.EXTRA_ADAPTER_STATE,
+                            NfcAdapter.STATE_OFF);
+                    if ((state == NfcAdapter.STATE_ON
+                            || state == NfcAdapter.STATE_OFF)
+                            && currentScreen == SCREEN_NFC) {
+                        startNfcReader();
+                    }
+                }
+            };
+        }
+        IntentFilter filter = new IntentFilter(
+                NfcAdapter.ACTION_ADAPTER_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(nfcStateReceiver, filter,
+                    Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(nfcStateReceiver, filter);
+        }
+        nfcStateReceiverRegistered = true;
+    }
+
+    private void unregisterNfcStateReceiver() {
+        if (nfcStateReceiver != null && nfcStateReceiverRegistered) {
+            try {
+                unregisterReceiver(nfcStateReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        nfcStateReceiverRegistered = false;
+    }
+
+    private void startNfcReader() {
+        if (nfcAdapter == null) {
+            nfcReaderActive = false;
+            nfcStatus.setText("呢部機冇 NFC 硬件，用唔到呢個工具。");
+            nfcSettingsButton.setVisibility(View.GONE);
+            return;
+        }
+        if (!nfcAdapter.isEnabled()) {
+            nfcReaderActive = false;
+            nfcStatusNeedsReset = true;
+            nfcStatus.setText("NFC 熄咗，開返先掃到晶片。");
+            nfcSettingsButton.setVisibility(View.VISIBLE);
+            return;
+        }
+        nfcSettingsButton.setVisibility(View.GONE);
+        if (lastNfcUid == null || nfcStatusNeedsReset) {
+            nfcStatus.setText(
+                    "準備好，將手機背面慢慢掃過晶片或者卡嘅位置…");
+            nfcStatusNeedsReset = false;
+        }
+        try {
+            nfcAdapter.enableReaderMode(this, nfcReaderCallback,
+                    NfcAdapter.FLAG_READER_NFC_A
+                            | NfcAdapter.FLAG_READER_NFC_B
+                            | NfcAdapter.FLAG_READER_NFC_F
+                            | NfcAdapter.FLAG_READER_NFC_V,
+                    null);
+            nfcReaderActive = true;
+        } catch (Exception e) {
+            nfcReaderActive = false;
+            nfcStatusNeedsReset = true;
+            nfcStatus.setText("開唔到 NFC 讀取模式，離開呢頁再入嚟試吓。");
+        }
+    }
+
+    private void disableNfcReader() {
+        if (nfcAdapter != null && nfcReaderActive) {
+            try {
+                nfcAdapter.disableReaderMode(this);
+            } catch (Exception ignored) {
+            }
+        }
+        nfcReaderActive = false;
+    }
+
+    private void openNfcSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_NFC_SETTINGS));
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(
+                        Settings.ACTION_WIRELESS_SETTINGS));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "開唔到系統設定，請自己去設定開 NFC",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void copyNfcUid() {
+        if (lastNfcUid == null || lastNfcUid.isEmpty()) {
+            return;
+        }
+        ClipboardManager clipboard =
+                getSystemService(ClipboardManager.class);
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(
+                    ClipData.newPlainText("NFC UID", lastNfcUid));
+            Toast.makeText(this, "已複製 UID：" + lastNfcUid,
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    // Called on a binder thread, not the UI thread: parse the tag
+    // here (connecting to read NDEF is blocking I/O), then post
+    // the finished rows to the UI.
+    private final NfcAdapter.ReaderCallback nfcReaderCallback = tag -> {
+        final List<String[]> rows = new ArrayList<>();
+        String parsedUid;
+        try {
+            parsedUid = describeNfcTag(tag, rows);
+        } catch (Exception e) {
+            // A malformed tag must not kill the callback silently;
+            // show what was parsed before the failure, if anything.
+            if (rows.isEmpty()) {
+                rows.add(new String[]{"讀取結果",
+                        "讀唔到呢張晶片，再掃一次試吓。"});
+            }
+            parsedUid = "";
+        }
+        final String uid = parsedUid;
+        final String time = new SimpleDateFormat("HH:mm:ss",
+                Locale.getDefault()).format(new Date());
+        runOnUiThread(() -> {
+            if (nfcRows == null) {
+                return;
+            }
+            lastNfcUid = uid;
+            nfcCopyUidButton.setEnabled(uid != null && !uid.isEmpty());
+            nfcRows.removeAllViews();
+            for (String[] row : rows) {
+                addInfoRow(nfcRows, row[0], row[1]);
+            }
+            nfcStatusNeedsReset = false;
+            nfcStatus.setText("掃到晶片 ✓（" + time
+                    + "）再掃另一張，結果會更新。");
+        });
+    };
+
+    /** Fills rows with label/value pairs; returns the UID text. */
+    private String describeNfcTag(Tag tag, List<String[]> rows) {
+        byte[] id = tag.getId();
+        String uid = (id == null || id.length == 0)
+                ? "" : bytesToHex(id, true, id.length);
+        rows.add(new String[]{"UID", uid.isEmpty()
+                ? "（冇 UID／隨機 UID）" : uid});
+
+        String[] techs = tag.getTechList();
+        List<String> techNames = new ArrayList<>();
+        boolean hasNdef = false;
+        boolean hasNdefFormatable = false;
+        if (techs != null) {
+            for (String tech : techs) {
+                techNames.add(friendlyNfcTech(tech));
+                if (tech.equals(Ndef.class.getName())) {
+                    hasNdef = true;
+                } else if (tech.equals(NdefFormatable.class.getName())) {
+                    hasNdefFormatable = true;
+                }
+            }
+        }
+        rows.add(new String[]{"晶片技術", techNames.isEmpty()
+                ? "未知" : String.join("、", techNames)});
+
+        NfcA nfcA = NfcA.get(tag);
+        if (nfcA != null) {
+            byte[] atqa = nfcA.getAtqa();
+            if (atqa != null && atqa.length > 0) {
+                rows.add(new String[]{"ATQA",
+                        bytesToHex(atqa, true, atqa.length)});
+            }
+            rows.add(new String[]{"SAK", String.format(Locale.ROOT,
+                    "0x%02X", nfcA.getSak() & 0xFF)});
+        }
+
+        IsoDep isoDep = IsoDep.get(tag);
+        if (isoDep != null) {
+            byte[] historical = isoDep.getHistoricalBytes();
+            if (historical != null && historical.length > 0) {
+                rows.add(new String[]{"ISO-DEP 歷史位元組",
+                        bytesToHex(historical, false, 32)});
+            }
+            byte[] hiLayer = isoDep.getHiLayerResponse();
+            if (hiLayer != null && hiLayer.length > 0) {
+                rows.add(new String[]{"ISO-DEP 高層回應",
+                        bytesToHex(hiLayer, false, 32)});
+            }
+        }
+
+        NdefMessage message = null;
+        if (hasNdef) {
+            Ndef ndef = Ndef.get(tag);
+            if (ndef != null) {
+                rows.add(new String[]{"NDEF 類型",
+                        valueOrUnknown(ndef.getType())});
+                rows.add(new String[]{"可寫入",
+                        ndef.isWritable() ? "係" : "否（唯讀）"});
+                rows.add(new String[]{"最大容量",
+                        ndef.getMaxSize() + " bytes"});
+                message = ndef.getCachedNdefMessage();
+                if (message == null) {
+                    try {
+                        ndef.connect();
+                        message = ndef.getNdefMessage();
+                    } catch (Exception ignored) {
+                        // Tag moved away or unreadable; the rows
+                        // above still stand.
+                    } finally {
+                        try {
+                            ndef.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        if (message != null && message.getRecords() != null
+                && message.getRecords().length > 0) {
+            for (NdefRecord record : message.getRecords()) {
+                describeNdefRecord(record, rows, 0);
+            }
+        } else if (hasNdef) {
+            rows.add(new String[]{"NDEF 資料", "讀唔到內容（可能係空卡，"
+                    + "或者掃嗰陣移開咗，再掃一次試吓）"});
+        } else if (hasNdefFormatable) {
+            rows.add(new String[]{"NDEF 資料",
+                    "未格式化，冇現成資料"});
+        } else {
+            rows.add(new String[]{"NDEF 資料", "冇。晶片可能用品牌自己"
+                    + "嘅加密格式，普通手機讀唔明內容，"
+                    + "只有品牌嘅系統先核對到。"});
+        }
+        return uid;
+    }
+
+    private String friendlyNfcTech(String techClassName) {
+        String simple = techClassName;
+        int dot = simple.lastIndexOf('.');
+        if (dot >= 0) {
+            simple = simple.substring(dot + 1);
+        }
+        switch (simple) {
+            case "NfcA":
+                return "NFC-A（ISO 14443-3A）";
+            case "NfcB":
+                return "NFC-B（ISO 14443-3B）";
+            case "NfcF":
+                return "NFC-F（FeliCa）";
+            case "NfcV":
+                return "NFC-V（ISO 15693）";
+            case "IsoDep":
+                return "ISO-DEP（ISO 14443-4）";
+            case "Ndef":
+                return "NDEF";
+            case "NdefFormatable":
+                return "NDEF 可格式化";
+            case "MifareClassic":
+                return "MIFARE Classic";
+            case "MifareUltralight":
+                return "MIFARE Ultralight";
+            case "NfcBarcode":
+                return "NFC Barcode";
+            default:
+                return simple;
+        }
+    }
+
+    // URI record prefix codes (NFC Forum RTD_URI table).
+    private static final String[] NDEF_URI_PREFIXES = {
+            "", "http://www.", "https://www.", "http://", "https://",
+            "tel:", "mailto:",
+            "ftp://anonymous:anonymous@", "ftp://ftp.", "ftps://",
+            "sftp://", "smb://", "nfs://", "ftp://", "dav://",
+            "news:", "telnet://", "imap:", "rtsp://", "urn:", "pop:",
+            "sip:", "sips:", "tftp:", "btspp://", "btl2cap://",
+            "btgoep://", "tcpobex://", "irdaobex://", "file://",
+            "urn:epc:id:", "urn:epc:tag:", "urn:epc:pat:",
+            "urn:epc:raw:", "urn:epc:", "urn:nfc:"};
+
+    private void describeNdefRecord(NdefRecord record,
+            List<String[]> rows, int depth) {
+        short tnf = record.getTnf();
+        byte[] type = record.getType();
+        byte[] payload = record.getPayload();
+        if (payload == null) {
+            payload = new byte[0];
+        }
+        String typeText = type == null ? ""
+                : new String(type, StandardCharsets.UTF_8);
+        if (tnf == NdefRecord.TNF_WELL_KNOWN
+                && Arrays.equals(type, NdefRecord.RTD_TEXT)) {
+            rows.add(new String[]{"NDEF 文字",
+                    decodeNdefText(payload)});
+        } else if (tnf == NdefRecord.TNF_WELL_KNOWN
+                && Arrays.equals(type, NdefRecord.RTD_URI)) {
+            rows.add(new String[]{"NDEF 連結",
+                    decodeNdefUri(payload)});
+        } else if (tnf == NdefRecord.TNF_WELL_KNOWN
+                && Arrays.equals(type, NdefRecord.RTD_SMART_POSTER)
+                && depth == 0) {
+            try {
+                NdefMessage inner = new NdefMessage(payload);
+                for (NdefRecord innerRecord : inner.getRecords()) {
+                    describeNdefRecord(innerRecord, rows, depth + 1);
+                }
+            } catch (Exception e) {
+                rows.add(new String[]{"NDEF Smart Poster",
+                        bytesToHex(payload, false, 32)});
+            }
+        } else if (tnf == NdefRecord.TNF_ABSOLUTE_URI) {
+            rows.add(new String[]{"NDEF 連結", typeText});
+        } else if (tnf == NdefRecord.TNF_MIME_MEDIA) {
+            String value = typeText.startsWith("text/")
+                    ? new String(payload, StandardCharsets.UTF_8)
+                    : bytesToHex(payload, false, 32);
+            rows.add(new String[]{"NDEF 資料（" + typeText + ")",
+                    value});
+        } else if (tnf == NdefRecord.TNF_EXTERNAL_TYPE) {
+            rows.add(new String[]{"NDEF 外部類型（" + typeText + ")",
+                    bytesToHex(payload, false, 32)});
+        } else if (tnf == NdefRecord.TNF_EMPTY) {
+            rows.add(new String[]{"NDEF 記錄", "（空）"});
+        } else {
+            rows.add(new String[]{"NDEF 記錄（TNF " + tnf
+                    + (typeText.isEmpty() ? "" : "，" + typeText) + ")",
+                    bytesToHex(payload, false, 32)});
+        }
+    }
+
+    private String decodeNdefText(byte[] payload) {
+        if (payload.length == 0) {
+            return "（空）";
+        }
+        int langLength = payload[0] & 0x3F;
+        boolean utf16 = (payload[0] & 0x80) != 0;
+        int start = Math.min(1 + langLength, payload.length);
+        return new String(payload, start, payload.length - start,
+                utf16 ? StandardCharsets.UTF_16
+                        : StandardCharsets.UTF_8);
+    }
+
+    private String decodeNdefUri(byte[] payload) {
+        if (payload.length == 0) {
+            return "（空）";
+        }
+        int code = payload[0] & 0xFF;
+        String prefix = code < NDEF_URI_PREFIXES.length
+                ? NDEF_URI_PREFIXES[code] : "";
+        return prefix + new String(payload, 1, payload.length - 1,
+                StandardCharsets.UTF_8);
+    }
+
+    /** Hex dump, optionally colon-separated, truncated with a note. */
+    private String bytesToHex(byte[] bytes, boolean colons,
+            int maxBytes) {
+        if (bytes == null || bytes.length == 0) {
+            return "";
+        }
+        int shown = Math.min(bytes.length, maxBytes);
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < shown; i++) {
+            if (colons && i > 0) {
+                out.append(':');
+            }
+            out.append(String.format(Locale.ROOT, "%02X",
+                    bytes[i] & 0xFF));
+        }
+        if (bytes.length > shown) {
+            out.append("…（共 ").append(bytes.length)
+                    .append(" bytes）");
+        }
+        return out.toString();
+    }
+
+
     // ---------- GPS ----------
 
     private void startGps() {
@@ -2685,6 +3326,12 @@ public class MainActivity extends Activity {
                 .getBoolean("cloud_backup", false);
     }
 
+    /** Persist the toggle synchronously; false if the write failed. */
+    private boolean setSportBackupEnabled(boolean enabled) {
+        return getSharedPreferences("sport_settings", MODE_PRIVATE)
+                .edit().putBoolean("cloud_backup", enabled).commit();
+    }
+
     private File sportStorageDir() {
         return sportBackupEnabled()
                 ? getFilesDir() : getNoBackupFilesDir();
@@ -2714,19 +3361,52 @@ public class MainActivity extends Activity {
                     Toast.LENGTH_LONG).show();
             return;
         }
-        getSharedPreferences("sport_settings", MODE_PRIVATE).edit()
-                .putBoolean("cloud_backup", enabled).apply();
-        if (!reconcileSportStorage()) {
-            // Roll back: restore the old choice and merge everything
-            // back into the old root so nothing stays split.
-            getSharedPreferences("sport_settings", MODE_PRIVATE).edit()
-                    .putBoolean("cloud_backup", !enabled).apply();
-            reconcileSportStorage();
+        // commit(), not apply(): the files move right after this, so
+        // the choice must be on disk first. With apply() a kill in
+        // between could leave the preference reverted while the
+        // records already sit in the other root.
+        if (!setSportBackupEnabled(enabled)) {
+            // Nothing has moved yet. Restore the in-memory value to
+            // match disk (commit updates memory even when the disk
+            // write fails) so the switch revert below does not
+            // re-enter this handler as a fresh toggle.
+            setSportBackupEnabled(!enabled);
             sportBackupSwitch.setChecked(!enabled);
             Toast.makeText(this,
-                    "搬唔到運動紀錄，備份設定維持不變。",
+                    "儲存唔到備份設定，維持不變。",
                     Toast.LENGTH_LONG).show();
             return;
+        }
+        if (!reconcileSportStorage()) {
+            if (setSportBackupEnabled(!enabled)) {
+                // Roll back: restore the old choice and merge
+                // everything back into the old root so nothing
+                // stays split.
+                reconcileSportStorage();
+                sportBackupSwitch.setChecked(!enabled);
+                Toast.makeText(this,
+                        "搬唔到運動紀錄，備份設定維持不變。",
+                        Toast.LENGTH_LONG).show();
+            } else {
+                // The new choice is already on disk and could not
+                // be undone; keep memory, switch and files aligned
+                // with it and retry the move (startup reconcile
+                // also retries, newer copy wins).
+                setSportBackupEnabled(enabled);
+                if (!reconcileSportStorage()) {
+                    Toast.makeText(this,
+                            "備份設定已改，但運動紀錄未搬完，"
+                                    + "重新開 app 會再試。",
+                            Toast.LENGTH_LONG).show();
+                    renderSportHistory();
+                    return;
+                }
+                // Move finished on retry: fall through to the
+                // normal success path below.
+            }
+            if (sportBackupEnabled() != enabled) {
+                return;
+            }
         }
         if (sportState == SPORT_PAUSED
                 || sportState == SPORT_FINISHED) {
@@ -5527,6 +6207,1662 @@ public class MainActivity extends Activity {
         }
         magnetRegistered = false;
     }
+
+
+    // ---------- Shared small UI builders (apps / storage / hardware) ----------
+
+    private TextView uiText(LinearLayout parent, String text, int sp,
+                            boolean variant, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        view.setTextColor(getColor(variant
+                ? R.color.md_on_surface_variant : R.color.md_on_surface));
+        if (bold) {
+            view.setTypeface(null, Typeface.BOLD);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(8);
+        view.setLayoutParams(params);
+        parent.addView(view);
+        return view;
+    }
+
+    private Button uiButton(LinearLayout parent, String text) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setAllCaps(false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        button.setTextColor(getColor(R.color.md_on_primary));
+        button.setBackgroundResource(R.drawable.bg_button_primary);
+        button.setStateListAnimator(null);
+        button.setMinHeight(dp(48));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(12);
+        button.setLayoutParams(params);
+        parent.addView(button);
+        return button;
+    }
+
+    /** addInfoRow variant that returns the row (for async updates). */
+    private TextView uiRow(LinearLayout parent, String label, String value) {
+        TextView row = new TextView(this);
+        row.setText(label + "：" + value);
+        row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        row.setTextColor(getColor(R.color.md_on_surface));
+        row.setBackgroundResource(R.drawable.bg_device);
+        int pad = dp(14);
+        row.setPadding(pad, pad, pad, pad);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(8);
+        row.setLayoutParams(params);
+        parent.addView(row);
+        return row;
+    }
+
+    private String orUnavailable(String value) {
+        return (value == null || value.trim().isEmpty()) ? "未提供" : value;
+    }
+
+    private String dateTimeText(long millis) {
+        if (millis <= 0) {
+            return "未提供";
+        }
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm",
+                Locale.getDefault()).format(new Date(millis));
+    }
+
+    // ---------- Apps tool ----------
+
+    // Without QUERY_ALL_PACKAGES (deliberately not requested: it is a
+    // broad, Play-restricted permission), Android 11+ package
+    // visibility means we see launcher apps (via the <queries>
+    // element in the manifest), this app, and whatever else the
+    // system exposes. The status line says exactly that instead of
+    // pretending this is every package on the phone.
+    private void buildAppsUi() {
+        appsStatus = uiText(appsContainer, "載入緊…", 15, false, false);
+        appsSearchInput = new EditText(this);
+        appsSearchInput.setHint("搜尋 App 名或者 package 名");
+        appsSearchInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        appsSearchInput.setSingleLine(true);
+        appsSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        appsSearchInput.setTextColor(getColor(R.color.md_on_surface));
+        appsSearchInput.setHintTextColor(
+                getColor(R.color.md_on_surface_variant));
+        LinearLayout.LayoutParams searchParams =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        searchParams.topMargin = dp(12);
+        appsSearchInput.setLayoutParams(searchParams);
+        appsContainer.addView(appsSearchInput);
+        appsSearchInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b,
+                                          int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b,
+                                      int c) {
+                renderApps();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+        LinearLayout toggles = new LinearLayout(this);
+        toggles.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams togglesParams =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        togglesParams.topMargin = dp(4);
+        toggles.setLayoutParams(togglesParams);
+        appsContainer.addView(toggles);
+        appsSortButton = uiButton(toggles, "排序：名稱");
+        appsFilterButton = uiButton(toggles, "顯示：全部");
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        half.topMargin = dp(8);
+        appsSortButton.setLayoutParams(half);
+        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        half2.topMargin = dp(8);
+        half2.leftMargin = dp(8);
+        appsFilterButton.setLayoutParams(half2);
+        appsSortButton.setOnClickListener(v -> {
+            appsSortBySize = !appsSortBySize;
+            appsSortButton.setText(appsSortBySize
+                    ? "排序：APK 大小" : "排序：名稱");
+            renderApps();
+        });
+        appsFilterButton.setOnClickListener(v -> {
+            appsFilter = (appsFilter + 1) % 3;
+            appsFilterButton.setText(appsFilter == 1 ? "顯示：用戶 App"
+                    : appsFilter == 2 ? "顯示：系統 App" : "顯示：全部");
+            renderApps();
+        });
+        Button refresh = uiButton(appsContainer, "重新載入清單");
+        refresh.setOnClickListener(v -> loadApps());
+        appsRows = new LinearLayout(this);
+        appsRows.setOrientation(LinearLayout.VERTICAL);
+        appsContainer.addView(appsRows);
+    }
+
+    private void loadApps() {
+        if (appsLoading) {
+            return;
+        }
+        appsLoading = true;
+        final int generation = ++appsLoadGeneration;
+        appsStatus.setText("載入緊已安裝 App…");
+        new Thread(() -> {
+            List<AppEntry> loaded = new ArrayList<>();
+            String error = null;
+            try {
+                PackageManager pm = getPackageManager();
+                Map<String, PackageInfo> byPackage = new HashMap<>();
+                Set<String> launcherPackages = new HashSet<>();
+                Intent launcher = new Intent(Intent.ACTION_MAIN);
+                launcher.addCategory(Intent.CATEGORY_LAUNCHER);
+                for (ResolveInfo info : pm.queryIntentActivities(
+                        launcher, 0)) {
+                    if (info.activityInfo != null) {
+                        launcherPackages.add(
+                                info.activityInfo.packageName);
+                    }
+                }
+                for (PackageInfo info : pm.getInstalledPackages(0)) {
+                    byPackage.put(info.packageName, info);
+                }
+                for (String pkg : launcherPackages) {
+                    if (!byPackage.containsKey(pkg)) {
+                        try {
+                            byPackage.put(pkg, pm.getPackageInfo(pkg, 0));
+                        } catch (Exception ignored) {
+                            // Vanished between query and lookup.
+                        }
+                    }
+                }
+                for (PackageInfo info : byPackage.values()) {
+                    ApplicationInfo ai = info.applicationInfo;
+                    if (ai == null) {
+                        continue;
+                    }
+                    AppEntry entry = new AppEntry();
+                    CharSequence label = ai.loadLabel(pm);
+                    entry.label = label == null
+                            ? info.packageName : label.toString();
+                    entry.packageName = info.packageName;
+                    entry.versionName = info.versionName;
+                    entry.system = (ai.flags
+                            & ApplicationInfo.FLAG_SYSTEM) != 0;
+                    entry.hasLauncher =
+                            launcherPackages.contains(info.packageName);
+                    entry.apkBytes = apkTotalBytes(ai);
+                    loaded.add(entry);
+                }
+            } catch (Exception e) {
+                error = "讀唔到 App 清單：" + e.getMessage();
+            }
+            final List<AppEntry> result = loaded;
+            final String failure = error;
+            runOnUiThread(() -> {
+                if (generation != appsLoadGeneration) {
+                    return;
+                }
+                appsLoading = false;
+                if (failure != null) {
+                    appsStatus.setText(failure);
+                    return;
+                }
+                appEntries.clear();
+                appEntries.addAll(result);
+                renderApps();
+            });
+        }, "kk-apps-load").start();
+    }
+
+    /** Base APK plus split APKs, from the files on disk. */
+    private long apkTotalBytes(ApplicationInfo ai) {
+        long total = 0;
+        if (ai.sourceDir != null) {
+            total += new File(ai.sourceDir).length();
+        }
+        if (ai.splitSourceDirs != null) {
+            for (String split : ai.splitSourceDirs) {
+                if (split != null) {
+                    total += new File(split).length();
+                }
+            }
+        }
+        return total;
+    }
+
+    private void renderApps() {
+        if (appsRows == null) {
+            return;
+        }
+        String query = appsSearchInput == null ? ""
+                : appsSearchInput.getText().toString().trim()
+                        .toLowerCase(Locale.ROOT);
+        List<AppEntry> shown = new ArrayList<>();
+        int userCount = 0;
+        int systemCount = 0;
+        for (AppEntry entry : appEntries) {
+            if (entry.system) {
+                systemCount++;
+            } else {
+                userCount++;
+            }
+            if (appsFilter == 1 && entry.system) {
+                continue;
+            }
+            if (appsFilter == 2 && !entry.system) {
+                continue;
+            }
+            if (!query.isEmpty()
+                    && !entry.label.toLowerCase(Locale.ROOT)
+                            .contains(query)
+                    && !entry.packageName.toLowerCase(Locale.ROOT)
+                            .contains(query)) {
+                continue;
+            }
+            shown.add(entry);
+        }
+        if (appsSortBySize) {
+            Collections.sort(shown,
+                    (a, b) -> Long.compare(b.apkBytes, a.apkBytes));
+        } else {
+            Collections.sort(shown, (a, b) -> a.label
+                    .compareToIgnoreCase(b.label));
+        }
+        if (!appsLoading) {
+            appsStatus.setText("顯示 " + shown.size() + " / "
+                + appEntries.size() + " 個（用戶 " + userCount
+                + "、系統 " + systemCount + "）\n"
+                + "Android 11+ 私隱限制：呢個 App 冇攞「查看所有 App」"
+                + "權限，只列到有圖示嘅 App 同系統容許睇到嘅，"
+                + "背景系統元件可能唔會出現。撳一個 App 睇詳情。");
+        }
+        appsRows.removeAllViews();
+        // Cap rendered rows: hundreds of heavyweight rows jank the
+        // scroll; search/filter narrows the list instead.
+        int cap = 300;
+        int renderCount = Math.min(shown.size(), cap);
+        for (int i = 0; i < renderCount; i++) {
+            AppEntry entry = shown.get(i);
+            TextView row = uiRow(appsRows, entry.label,
+                    (entry.system ? "系統" : "用戶") + " · "
+                            + formatBytes(entry.apkBytes)
+                            + (entry.versionName == null ? ""
+                                    : " · v" + entry.versionName)
+                            + "\n" + entry.packageName);
+            row.setClickable(true);
+            row.setFocusable(true);
+            final String pkg = entry.packageName;
+            row.setOnClickListener(v -> showAppDetail(pkg));
+        }
+        if (shown.size() > cap) {
+            uiText(appsRows, "仲有 " + (shown.size() - cap)
+                    + " 個未顯示，用上面搜尋或者過濾收窄範圍。",
+                    14, true, false);
+        }
+    }
+
+    private static final String[] SENSITIVE_PERMISSIONS = {
+            "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION",
+            "ACCESS_BACKGROUND_LOCATION", "CAMERA", "RECORD_AUDIO",
+            "READ_CONTACTS", "WRITE_CONTACTS", "GET_ACCOUNTS",
+            "READ_SMS", "SEND_SMS", "RECEIVE_SMS", "READ_CALL_LOG",
+            "WRITE_CALL_LOG", "CALL_PHONE", "READ_PHONE_STATE",
+            "READ_PHONE_NUMBERS", "PROCESS_OUTGOING_CALLS",
+            "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE",
+            "READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO",
+            "READ_MEDIA_AUDIO", "MANAGE_EXTERNAL_STORAGE",
+            "BODY_SENSORS", "ACTIVITY_RECOGNITION",
+            "BLUETOOTH_CONNECT", "BLUETOOTH_SCAN",
+            "BLUETOOTH_ADVERTISE", "READ_CALENDAR", "WRITE_CALENDAR",
+            "SYSTEM_ALERT_WINDOW", "REQUEST_INSTALL_PACKAGES",
+            "QUERY_ALL_PACKAGES", "ACCESS_MEDIA_LOCATION"};
+
+    private boolean isSensitivePermission(String permission) {
+        String shortName = permission.substring(
+                permission.lastIndexOf('.') + 1);
+        for (String sensitive : SENSITIVE_PERMISSIONS) {
+            if (sensitive.equals(shortName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void showAppDetail(String packageName) {
+        Toast.makeText(this, "讀取緊詳情…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String title;
+            String body;
+            try {
+                PackageManager pm = getPackageManager();
+                int flags = PackageManager.GET_PERMISSIONS
+                        | PackageManager.GET_ACTIVITIES
+                        | PackageManager.GET_SERVICES
+                        | PackageManager.GET_RECEIVERS
+                        | PackageManager.GET_PROVIDERS;
+                PackageInfo info = pm.getPackageInfo(packageName, flags);
+                ApplicationInfo ai = info.applicationInfo;
+                CharSequence label = ai == null ? null : ai.loadLabel(pm);
+                title = label == null ? packageName : label.toString();
+                body = buildAppDetailText(pm, info);
+            } catch (Exception e) {
+                title = packageName;
+                body = "讀唔到詳情（可能已經解除安裝）："
+                        + e.getMessage();
+            }
+            final String dialogTitle = title;
+            final String dialogBody = body;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                LinearLayout layout = new LinearLayout(this);
+                layout.setOrientation(LinearLayout.VERTICAL);
+                int pad = dp(20);
+                layout.setPadding(pad, pad, pad, pad);
+                ScrollView scroll = new ScrollView(this);
+                TextView text = new TextView(this);
+                text.setText(dialogBody);
+                text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                text.setTextColor(getColor(R.color.md_on_surface));
+                text.setTextIsSelectable(true);
+                scroll.addView(text);
+                layout.addView(scroll, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, dp(380)));
+                LinearLayout actions = new LinearLayout(this);
+                actions.setOrientation(LinearLayout.HORIZONTAL);
+                layout.addView(actions);
+                AlertDialog dialog = new AlertDialog.Builder(this)
+                        .setTitle(dialogTitle)
+                        .setView(layout)
+                        .create();
+                Button export = uiButton(actions, "導出 APK");
+                Button settings = uiButton(actions, "設定");
+                Button uninstall = uiButton(actions, "解除安裝");
+                Button close = uiButton(actions, "關閉");
+                for (Button b : new Button[]{export, settings,
+                        uninstall, close}) {
+                    LinearLayout.LayoutParams p =
+                            new LinearLayout.LayoutParams(0,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    1f);
+                    p.topMargin = dp(12);
+                    p.leftMargin = dp(4);
+                    p.rightMargin = dp(4);
+                    b.setLayoutParams(p);
+                    b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                }
+                export.setOnClickListener(v -> exportApk(packageName));
+                settings.setOnClickListener(v -> {
+                    try {
+                        Intent intent = new Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + packageName));
+                        startActivity(intent);
+                    } catch (Exception e) {
+                        Toast.makeText(this, "開唔到應用程式設定",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+                uninstall.setOnClickListener(v -> {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_DELETE,
+                                Uri.parse("package:" + packageName));
+                        startActivity(intent);
+                    } catch (Exception e) {
+                        Toast.makeText(this, "開唔到解除安裝畫面",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+                close.setOnClickListener(v -> dialog.dismiss());
+                dialog.show();
+            });
+        }, "kk-app-detail").start();
+    }
+
+    private String buildAppDetailText(PackageManager pm, PackageInfo info) {
+        ApplicationInfo ai = info.applicationInfo;
+        StringBuilder sb = new StringBuilder();
+        sb.append("Package：").append(info.packageName).append('\n');
+        sb.append("版本：").append(orUnavailable(info.versionName))
+                .append("（code ").append(info.versionCode)
+                .append("）\n");
+        if (ai != null) {
+            sb.append("類型：").append((ai.flags
+                    & ApplicationInfo.FLAG_SYSTEM) != 0
+                    ? "系統 App" : "用戶 App").append('\n');
+            sb.append("minSdk：").append(ai.minSdkVersion)
+                    .append("　targetSdk：").append(ai.targetSdkVersion)
+                    .append('\n');
+            sb.append("APK 大小：").append(formatBytes(apkTotalBytes(ai)));
+            if (ai.splitSourceDirs != null
+                    && ai.splitSourceDirs.length > 0) {
+                sb.append("（base + ").append(ai.splitSourceDirs.length)
+                        .append(" 個 split APK；導出會逐個檔案出，"
+                                + "單獨 base 未必裝得返）");
+            }
+            sb.append('\n');
+            sb.append("安裝路徑：").append(orUnavailable(ai.sourceDir))
+                    .append('\n');
+            sb.append("數據目錄：").append(orUnavailable(ai.dataDir))
+                    .append('\n');
+            sb.append("Native libs：").append(nativeLibsText(ai))
+                    .append('\n');
+        }
+        String installer = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                installer = pm.getInstallSourceInfo(info.packageName)
+                        .getInstallingPackageName();
+            } else {
+                installer = pm.getInstallerPackageName(info.packageName);
+            }
+        } catch (Exception ignored) {
+            installer = null;
+        }
+        sb.append("安裝來源：").append(orUnavailable(installer))
+                .append('\n');
+        sb.append("首次安裝：").append(dateTimeText(info.firstInstallTime))
+                .append('\n');
+        sb.append("最後更新：").append(dateTimeText(info.lastUpdateTime))
+                .append('\n');
+        sb.append("元件：Activity ").append(countOf(info.activities))
+                .append("、Service ").append(countOf(info.services))
+                .append("、Receiver ").append(countOf(info.receivers))
+                .append("、Provider ").append(countOf(info.providers))
+                .append('\n');
+        String[] permissions = info.requestedPermissions;
+        int[] permissionFlags = info.requestedPermissionsFlags;
+        int sensitiveGranted = 0;
+        int sensitiveTotal = 0;
+        StringBuilder permText = new StringBuilder();
+        if (permissions != null) {
+            for (int i = 0; i < permissions.length; i++) {
+                boolean granted = permissionFlags != null
+                        && i < permissionFlags.length
+                        && (permissionFlags[i] & PackageInfo
+                                .REQUESTED_PERMISSION_GRANTED) != 0;
+                boolean sensitive =
+                        isSensitivePermission(permissions[i]);
+                if (sensitive) {
+                    sensitiveTotal++;
+                    if (granted) {
+                        sensitiveGranted++;
+                    }
+                }
+                permText.append(sensitive ? "⚠ " : "· ")
+                        .append(permissions[i].substring(
+                                permissions[i].lastIndexOf('.') + 1))
+                        .append(granted ? "（已授權）" : "（未授權）")
+                        .append('\n');
+            }
+        }
+        sb.append("\n權限（共 ").append(permissions == null
+                ? 0 : permissions.length)
+                .append(" 個，⚠ 敏感 ").append(sensitiveTotal)
+                .append(" 個、其中已授權 ").append(sensitiveGranted)
+                .append(" 個）：\n");
+        sb.append(permText.length() == 0 ? "冇宣告權限\n" : permText);
+        return sb.toString();
+    }
+
+    private int countOf(Object[] array) {
+        return array == null ? 0 : array.length;
+    }
+
+    private String nativeLibsText(ApplicationInfo ai) {
+        if (ai.nativeLibraryDir == null) {
+            return "未提供";
+        }
+        File dir = new File(ai.nativeLibraryDir);
+        String[] names = dir.list();
+        if (names == null || names.length == 0) {
+            return "冇（" + ai.nativeLibraryDir + "）";
+        }
+        Arrays.sort(names);
+        StringBuilder sb = new StringBuilder();
+        sb.append(names.length).append(" 個：");
+        int shown = Math.min(names.length, 20);
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) {
+                sb.append("、");
+            }
+            sb.append(names[i]);
+        }
+        if (names.length > shown) {
+            sb.append(" …");
+        }
+        return sb.toString();
+    }
+
+    /** Copy base (+split) APKs to Downloads/kk-tools. */
+    private void exportApk(String packageName) {
+        Toast.makeText(this, "導出緊 APK…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String result;
+            try {
+                PackageManager pm = getPackageManager();
+                PackageInfo info = pm.getPackageInfo(packageName, 0);
+                ApplicationInfo ai = info.applicationInfo;
+                if (ai == null || ai.sourceDir == null) {
+                    throw new IllegalStateException("搵唔到 APK 檔案");
+                }
+                String version = info.versionName == null ? ""
+                        : "-" + info.versionName.replaceAll(
+                                "[^A-Za-z0-9._-]", "_");
+                List<String> written = new ArrayList<>();
+                written.add(copyApkFile(new File(ai.sourceDir),
+                        packageName + version + ".apk"));
+                if (ai.splitSourceDirs != null) {
+                    for (int i = 0; i < ai.splitSourceDirs.length; i++) {
+                        String splitName = ai.splitNames != null
+                                && i < ai.splitNames.length
+                                && ai.splitNames[i] != null
+                                ? ai.splitNames[i].replaceAll(
+                                        "[^A-Za-z0-9._-]", "_")
+                                : "split" + i;
+                        written.add(copyApkFile(
+                                new File(ai.splitSourceDirs[i]),
+                                packageName + version + "-"
+                                        + splitName + ".apk"));
+                    }
+                }
+                result = "已導出 " + written.size() + " 個檔案去 "
+                        + written.get(0)
+                        + (written.size() > 1
+                                ? " 等（split App 要齊晒先裝得返）"
+                                : "");
+            } catch (Exception e) {
+                result = "導出失敗：" + e.getMessage();
+            }
+            final String message = result;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    Toast.makeText(this, message,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "kk-apk-export").start();
+    }
+
+    private String copyApkFile(File source, String name) throws Exception {
+        String mime = "application/vnd.android.package-archive";
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            values.put(MediaStore.Downloads.MIME_TYPE, mime);
+            values.put(MediaStore.Downloads.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/kk-tools");
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) {
+                throw new IllegalStateException("建立唔到下載檔案");
+            }
+            try {
+                try (InputStream in = new FileInputStream(source);
+                     OutputStream out =
+                             getContentResolver().openOutputStream(uri)) {
+                    if (out == null) {
+                        throw new IllegalStateException("開唔到輸出檔案");
+                    }
+                    copyStream(in, out);
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Downloads.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+            } catch (Exception e) {
+                // Never leave a half-written APK in Downloads.
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (Exception ignored) {
+                }
+                throw e;
+            }
+            return "下載/kk-tools/" + name;
+        }
+        File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (dir == null) {
+            throw new IllegalStateException("儲存空間不可用");
+        }
+        File file = new File(dir, name);
+        int suffix = 2;
+        while (file.exists()) {
+            int dot = name.lastIndexOf('.');
+            file = new File(dir, name.substring(0, dot) + "-"
+                    + suffix + name.substring(dot));
+            suffix++;
+        }
+        try (InputStream in = new FileInputStream(source);
+             OutputStream out = new FileOutputStream(file)) {
+            copyStream(in, out);
+        } catch (Exception e) {
+            // Remove the partial copy we just created.
+            file.delete();
+            throw e;
+        }
+        return file.getAbsolutePath();
+    }
+
+    private void copyStream(InputStream in, OutputStream out)
+            throws Exception {
+        byte[] buffer = new byte[65536];
+        int read;
+        while ((read = in.read(buffer)) > 0) {
+            out.write(buffer, 0, read);
+        }
+        out.flush();
+    }
+
+    // ---------- Storage analysis tool (read-only) ----------
+
+    // MediaStore only: no MANAGE_EXTERNAL_STORAGE, never deletes
+    // anything. Without the media read permissions the system only
+    // exposes this app's own media, so the page explains and offers
+    // the permission button instead of showing misleading totals.
+    // "Documents/other" is limited to what MediaStore exposes;
+    // other apps' documents need the system file picker and are
+    // not counted. The status line states the scope.
+    private void buildStorageAnalysisUi() {
+        saStatus = uiText(storageAnalysisContainer, "載入緊…",
+                15, false, false);
+        saPermissionButton = uiButton(storageAnalysisContainer,
+                "俾媒體讀取權限（睇其他 App 嘅相／片／歌）");
+        saPermissionButton.setOnClickListener(v -> requestMediaPermissions());
+        Button refresh = uiButton(storageAnalysisContainer, "重新掃描");
+        refresh.setOnClickListener(v -> loadStorageAnalysis());
+        saRows = new LinearLayout(this);
+        saRows.setOrientation(LinearLayout.VERTICAL);
+        storageAnalysisContainer.addView(saRows);
+        uiText(storageAnalysisContainer, "重複檔案偵測", 17, false, true);
+        uiText(storageAnalysisContainer,
+                "先按大小分組，只對同大小嘅檔案計 SHA-256 核對內容，"
+                        + "唔會刪除任何檔案。檔案多／大嗰陣可能要幾分鐘，"
+                        + "可以隨時取消；離開呢頁會自動停止。",
+                14, true, false);
+        saDupButton = uiButton(storageAnalysisContainer, "開始偵測重複檔案");
+        saDupButton.setOnClickListener(v -> startDuplicateScan());
+        saDupCancelButton = uiButton(storageAnalysisContainer, "取消偵測");
+        saDupCancelButton.setVisibility(View.GONE);
+        saDupCancelButton.setOnClickListener(v -> {
+            dupScanCancelled = true;
+            saDupStatus.setText("取消緊…");
+        });
+        saDupStatus = uiText(storageAnalysisContainer, "", 14, true, false);
+        saDupRows = new LinearLayout(this);
+        saDupRows.setOrientation(LinearLayout.VERTICAL);
+        storageAnalysisContainer.addView(saDupRows);
+    }
+
+    private boolean hasFullMediaPermission() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES)
+                            == PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO)
+                            == PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO)
+                            == PackageManager.PERMISSION_GRANTED;
+        }
+        return checkSelfPermission(
+                Manifest.permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestMediaPermissions() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{
+                    Manifest.permission.READ_MEDIA_IMAGES,
+                    Manifest.permission.READ_MEDIA_VIDEO,
+                    Manifest.permission.READ_MEDIA_AUDIO}, REQ_MEDIA);
+        } else {
+            requestPermissions(new String[]{
+                    Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_MEDIA);
+        }
+    }
+
+    private void loadStorageAnalysis() {
+        if (saLoading) {
+            return;
+        }
+        cancelDuplicateScan();
+        saLoading = true;
+        final int generation = ++saLoadGeneration;
+        saStatus.setText("掃描緊 MediaStore…");
+        new Thread(() -> {
+            List<MediaEntry> loaded = new ArrayList<>();
+            String error = null;
+            try {
+                Uri uri = MediaStore.Files.getContentUri("external");
+                String[] projection = {
+                        MediaStore.Files.FileColumns._ID,
+                        MediaStore.Files.FileColumns.DISPLAY_NAME,
+                        MediaStore.Files.FileColumns.SIZE,
+                        MediaStore.Files.FileColumns.MIME_TYPE,
+                        MediaStore.Files.FileColumns.DATE_MODIFIED,
+                        MediaStore.Files.FileColumns.MEDIA_TYPE};
+                try (Cursor cursor = getContentResolver().query(
+                        uri, projection, null, null, null)) {
+                    if (cursor != null) {
+                        int idCol = cursor.getColumnIndexOrThrow(
+                                MediaStore.Files.FileColumns._ID);
+                        int nameCol = cursor.getColumnIndexOrThrow(
+                                MediaStore.Files.FileColumns.DISPLAY_NAME);
+                        int sizeCol = cursor.getColumnIndexOrThrow(
+                                MediaStore.Files.FileColumns.SIZE);
+                        int mimeCol = cursor.getColumnIndexOrThrow(
+                                MediaStore.Files.FileColumns.MIME_TYPE);
+                        int dateCol = cursor.getColumnIndexOrThrow(
+                                MediaStore.Files.FileColumns.DATE_MODIFIED);
+                        int typeCol = cursor.getColumnIndexOrThrow(
+                                MediaStore.Files.FileColumns.MEDIA_TYPE);
+                        while (cursor.moveToNext()) {
+                            MediaEntry entry = new MediaEntry();
+                            entry.id = cursor.getLong(idCol);
+                            entry.name = cursor.getString(nameCol);
+                            entry.size = cursor.isNull(sizeCol)
+                                    ? 0 : cursor.getLong(sizeCol);
+                            entry.mime = cursor.getString(mimeCol);
+                            entry.modifiedSec = cursor.isNull(dateCol)
+                                    ? 0 : cursor.getLong(dateCol);
+                            entry.mediaType = cursor.isNull(typeCol)
+                                    ? 0 : cursor.getInt(typeCol);
+                            if (entry.name != null
+                                    && !entry.name.isEmpty()) {
+                                loaded.add(entry);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                error = "掃描失敗：" + e.getMessage();
+            }
+            final List<MediaEntry> result = loaded;
+            final String failure = error;
+            runOnUiThread(() -> {
+                if (generation != saLoadGeneration) {
+                    return;
+                }
+                saLoading = false;
+                if (failure != null) {
+                    saStatus.setText(failure);
+                    return;
+                }
+                mediaEntries.clear();
+                mediaEntries.addAll(result);
+                if (saDupRows != null) {
+                    saDupRows.removeAllViews();
+                }
+                if (saDupStatus != null) {
+                    saDupStatus.setText("");
+                }
+                renderStorageAnalysis();
+            });
+        }, "kk-storage-scan").start();
+    }
+
+    private String mediaCategory(MediaEntry entry) {
+        switch (entry.mediaType) {
+            case MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE:
+                return "圖片";
+            case MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO:
+                return "影片";
+            case MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO:
+                return "音訊";
+            case MediaStore.Files.FileColumns.MEDIA_TYPE_DOCUMENT:
+                return "文件";
+            default:
+                break;
+        }
+        String mime = entry.mime == null ? "" : entry.mime;
+        if (mime.startsWith("image/")) {
+            return "圖片";
+        }
+        if (mime.startsWith("video/")) {
+            return "影片";
+        }
+        if (mime.startsWith("audio/")) {
+            return "音訊";
+        }
+        if (mime.startsWith("application/pdf")
+                || mime.startsWith("text/")
+                || mime.contains("document")
+                || mime.contains("spreadsheet")
+                || mime.contains("presentation")) {
+            return "文件";
+        }
+        return "其他";
+    }
+
+    private void renderStorageAnalysis() {
+        if (saRows == null) {
+            return;
+        }
+        boolean permitted = hasFullMediaPermission();
+        saPermissionButton.setVisibility(permitted
+                ? View.GONE : View.VISIBLE);
+        long totalBytes = 0;
+        Map<String, long[]> categories = new TreeMap<>();
+        for (MediaEntry entry : mediaEntries) {
+            totalBytes += Math.max(0, entry.size);
+            long[] agg = categories.get(mediaCategory(entry));
+            if (agg == null) {
+                agg = new long[2];
+                categories.put(mediaCategory(entry), agg);
+            }
+            agg[0]++;
+            agg[1] += Math.max(0, entry.size);
+        }
+        if (!saLoading) {
+            saStatus.setText("MediaStore 睇到 " + mediaEntries.size()
+                + " 個檔案，共 " + formatBytes(totalBytes) + "。\n"
+                + (permitted
+                        ? "範圍：相／片／歌齊全；文件／其他只計 "
+                                + "MediaStore 容許睇到嘅（其他 App 嘅文件"
+                                + "系統唔俾直接列出），唔等於全機用量。"
+                        : "未俾齊媒體權限，而家只睇到呢個 App 自己"
+                                + "同已授權類別嘅檔案，數字唔代表全機。"
+                                + "俾齊權限先睇到其他 App 嘅相／片／歌。")
+                + "\n只讀分析，唔會刪除任何檔案。撳檔案可以開啟。");
+        }
+        saRows.removeAllViews();
+        String[] order = {"圖片", "影片", "音訊", "文件", "其他"};
+        for (String category : order) {
+            long[] agg = categories.get(category);
+            if (agg == null) {
+                continue;
+            }
+            addUsageBar(saRows, category, agg[1],
+                    Math.max(1, totalBytes));
+            uiRow(saRows, category, agg[0] + " 個 · "
+                    + formatBytes(agg[1]));
+        }
+        List<MediaEntry> largest = new ArrayList<>(mediaEntries);
+        Collections.sort(largest,
+                (a, b) -> Long.compare(b.size, a.size));
+        uiText(saRows, "最大檔案（頭 50 個）", 17, false, true);
+        int shown = Math.min(50, largest.size());
+        for (int i = 0; i < shown; i++) {
+            MediaEntry entry = largest.get(i);
+            TextView row = uiRow(saRows, entry.name,
+                    formatBytes(entry.size) + " · "
+                            + mediaCategory(entry)
+                            + (entry.mime == null ? ""
+                                    : " · " + entry.mime)
+                            + "\n" + (entry.modifiedSec > 0
+                                    ? dateTimeText(
+                                            entry.modifiedSec * 1000L)
+                                    : "日期未提供"));
+            row.setClickable(true);
+            row.setFocusable(true);
+            final MediaEntry tapped = entry;
+            row.setOnClickListener(v -> openMediaEntry(tapped));
+        }
+        if (largest.isEmpty()) {
+            uiText(saRows, "冇檔案（或者未俾權限）。", 14, true, false);
+        }
+    }
+
+    private void openMediaEntry(MediaEntry entry) {
+        try {
+            Uri uri = ContentUris.withAppendedId(
+                    MediaStore.Files.getContentUri("external"), entry.id);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri,
+                    entry.mime == null ? "*/*" : entry.mime);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "開唔到呢個檔案（冇合適 App？）",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void cancelDuplicateScan() {
+        if (dupScanning) {
+            dupScanCancelled = true;
+        }
+    }
+
+    private void startDuplicateScan() {
+        if (dupScanning) {
+            return;
+        }
+        if (mediaEntries.isEmpty()) {
+            saDupStatus.setText("未有檔案數據，先重新掃描。");
+            return;
+        }
+        // Only same-size files can be duplicates; hashing is
+        // restricted to those candidates.
+        Map<Long, List<MediaEntry>> bySize = new HashMap<>();
+        for (MediaEntry entry : mediaEntries) {
+            if (entry.size <= 0) {
+                continue;
+            }
+            List<MediaEntry> group = bySize.get(entry.size);
+            if (group == null) {
+                group = new ArrayList<>();
+                bySize.put(entry.size, group);
+            }
+            group.add(entry);
+        }
+        final List<MediaEntry> candidates = new ArrayList<>();
+        for (List<MediaEntry> group : bySize.values()) {
+            if (group.size() >= 2) {
+                candidates.addAll(group);
+            }
+        }
+        if (candidates.isEmpty()) {
+            saDupStatus.setText("冇同大小嘅檔案，唔會有重複。");
+            saDupRows.removeAllViews();
+            return;
+        }
+        dupScanning = true;
+        dupScanCancelled = false;
+        saDupButton.setEnabled(false);
+        saDupCancelButton.setVisibility(View.VISIBLE);
+        saDupRows.removeAllViews();
+        saDupStatus.setText("核對緊 0 / " + candidates.size()
+                + " 個同大小檔案…");
+        final List<MediaEntry> snapshot = candidates;
+        new Thread(() -> {
+            Map<String, List<MediaEntry>> byHash = new HashMap<>();
+            int done = 0;
+            int failed = 0;
+            long lastProgressMs = 0;
+            for (MediaEntry entry : snapshot) {
+                if (dupScanCancelled) {
+                    break;
+                }
+                String hash = hashMediaEntry(entry);
+                if (hash == null) {
+                    if (!dupScanCancelled) {
+                        failed++;
+                    }
+                } else {
+                    String key = entry.size + ":" + hash;
+                    List<MediaEntry> group = byHash.get(key);
+                    if (group == null) {
+                        group = new ArrayList<>();
+                        byHash.put(key, group);
+                    }
+                    group.add(entry);
+                }
+                done++;
+                long now = System.currentTimeMillis();
+                if (now - lastProgressMs > 250
+                        || done == snapshot.size()) {
+                    lastProgressMs = now;
+                    final int progress = done;
+                    runOnUiThread(() -> {
+                        if (dupScanning) {
+                            saDupStatus.setText("核對緊 " + progress
+                                    + " / " + snapshot.size()
+                                    + " 個同大小檔案…");
+                        }
+                    });
+                }
+            }
+            final boolean cancelled = dupScanCancelled;
+            List<List<MediaEntry>> groups = new ArrayList<>();
+            long wasted = 0;
+            for (List<MediaEntry> group : byHash.values()) {
+                if (group.size() >= 2) {
+                    groups.add(group);
+                    wasted += group.get(0).size * (group.size() - 1L);
+                }
+            }
+            Collections.sort(groups, (a, b) -> Long.compare(
+                    b.get(0).size * (b.size() - 1L),
+                    a.get(0).size * (a.size() - 1L)));
+            final List<List<MediaEntry>> resultGroups = groups;
+            final long wastedBytes = wasted;
+            final int failedCount = failed;
+            runOnUiThread(() -> {
+                dupScanning = false;
+                dupScanCancelled = false;
+                if (saDupButton == null) {
+                    return;
+                }
+                saDupButton.setEnabled(true);
+                saDupCancelButton.setVisibility(View.GONE);
+                if (cancelled) {
+                    saDupStatus.setText("已取消偵測，結果唔完整，"
+                            + "冇顯示。");
+                    saDupRows.removeAllViews();
+                    return;
+                }
+                saDupStatus.setText("偵測完成：" + resultGroups.size()
+                        + " 組重複，浪費約 " + formatBytes(wastedBytes)
+                        + (failedCount > 0
+                                ? "（" + failedCount
+                                        + " 個檔案讀唔到，已略過）"
+                                : "")
+                        + "。只係報告，唔會自動刪除；"
+                        + "要刪請自己去相簿／檔案管理刪。");
+                saDupRows.removeAllViews();
+                int groupCap = Math.min(resultGroups.size(), 100);
+                for (int i = 0; i < groupCap; i++) {
+                    List<MediaEntry> group = resultGroups.get(i);
+                    StringBuilder names = new StringBuilder();
+                    int nameCap = Math.min(group.size(), 20);
+                    for (int j = 0; j < nameCap; j++) {
+                        if (j > 0) {
+                            names.append('\n');
+                        }
+                        names.append("· ").append(group.get(j).name);
+                    }
+                    if (group.size() > nameCap) {
+                        names.append("\n· …仲有 ")
+                                .append(group.size() - nameCap)
+                                .append(" 個");
+                    }
+                    TextView row = uiRow(saDupRows,
+                            "重複 " + group.size() + " 份 × "
+                                    + formatBytes(group.get(0).size),
+                            "浪費 " + formatBytes(group.get(0).size
+                                    * (group.size() - 1L))
+                                    + "\n" + names);
+                    final MediaEntry first = group.get(0);
+                    row.setClickable(true);
+                    row.setFocusable(true);
+                    row.setOnClickListener(
+                            v -> openMediaEntry(first));
+                }
+                if (resultGroups.size() > groupCap) {
+                    uiText(saDupRows, "仲有 "
+                            + (resultGroups.size() - groupCap)
+                            + " 組未顯示。", 14, true, false);
+                }
+            });
+        }, "kk-dup-scan").start();
+    }
+
+    /** SHA-256 of a MediaStore item, or null if unreadable/cancelled. */
+    private String hashMediaEntry(MediaEntry entry) {
+        Uri uri = ContentUris.withAppendedId(
+                MediaStore.Files.getContentUri("external"), entry.id);
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) {
+                return null;
+            }
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[65536];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                if (dupScanCancelled) {
+                    return null;
+                }
+                digest.update(buffer, 0, read);
+            }
+            StringBuilder hex = new StringBuilder();
+            for (byte b : digest.digest()) {
+                hex.append(String.format(Locale.US, "%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // ---------- Hardware detail tool ----------
+
+    // Every probe is best-effort: anything the system does not
+    // expose (or needs a permission this app does not hold) shows
+    // 「未提供」instead of failing the page.
+    private void renderHardware() {
+        hardwareContainer.removeAllViews();
+        Button refresh = uiButton(hardwareContainer, "重新讀取");
+        refresh.setOnClickListener(v -> renderHardware());
+
+        uiText(hardwareContainer, "處理器", 17, false, true);
+        int cores = Runtime.getRuntime().availableProcessors();
+        uiRow(hardwareContainer, "CPU 核心", cores + " 核");
+        if (Build.VERSION.SDK_INT >= 31) {
+            uiRow(hardwareContainer, "SoC",
+                    orUnavailable(Build.SOC_MANUFACTURER) + " "
+                            + orUnavailable(Build.SOC_MODEL));
+        } else {
+            uiRow(hardwareContainer, "SoC",
+                    "未提供（Android 12 以下唔公開）");
+        }
+        uiRow(hardwareContainer, "硬件平台",
+                orUnavailable(Build.HARDWARE) + " / "
+                        + orUnavailable(Build.BOARD));
+        uiRow(hardwareContainer, "CPU ABI",
+                Build.SUPPORTED_ABIS == null ? "未提供"
+                        : String.join(", ", Build.SUPPORTED_ABIS));
+        StringBuilder freq = new StringBuilder();
+        for (int i = 0; i < cores; i++) {
+            long cur = readCpuFreqKhz(i, "scaling_cur_freq");
+            long max = readCpuFreqKhz(i, "cpuinfo_max_freq");
+            if (i > 0) {
+                freq.append('\n');
+            }
+            freq.append("cpu").append(i).append("：")
+                    .append(cur > 0 ? freqText(cur) : "未提供");
+            if (max > 0) {
+                freq.append("（最高 ").append(freqText(max))
+                        .append("）");
+            }
+        }
+        uiRow(hardwareContainer, "各核心頻率", freq.toString());
+        ActivityManager am = getSystemService(ActivityManager.class);
+        if (am != null) {
+            ActivityManager.MemoryInfo memory =
+                    new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(memory);
+            uiRow(hardwareContainer, "RAM 總量",
+                    formatBytes(memory.totalMem));
+        }
+
+        uiText(hardwareContainer, "圖形處理器", 17, false, true);
+        hardwareGpuRow = uiRow(hardwareContainer, "GPU",
+                hardwareGpuText == null ? "讀取緊…" : hardwareGpuText);
+        if (hardwareGpuText == null) {
+            probeGpu();
+        }
+
+        uiText(hardwareContainer, "螢幕", 17, false, true);
+        renderDisplayRows();
+
+        uiText(hardwareContainer, "相機", 17, false, true);
+        renderCameraRows();
+
+        uiText(hardwareContainer, "流動網絡 / SIM", 17, false, true);
+        renderTelephonyRows();
+
+        uiText(hardwareContainer, "系統", 17, false, true);
+        uiRow(hardwareContainer, "裝置",
+                Build.MANUFACTURER + " " + Build.MODEL
+                        + "（" + orUnavailable(Build.DEVICE) + "）");
+        uiRow(hardwareContainer, "Android",
+                Build.VERSION.RELEASE + "（API "
+                        + Build.VERSION.SDK_INT + "）");
+        uiRow(hardwareContainer, "安全更新",
+                Build.VERSION.SDK_INT >= 23
+                        ? orUnavailable(Build.VERSION.SECURITY_PATCH)
+                        : "未提供");
+        uiRow(hardwareContainer, "核心版本",
+                orUnavailable(System.getProperty("os.version")));
+        uiRow(hardwareContainer, "Build 指紋",
+                orUnavailable(Build.FINGERPRINT));
+        uiRow(hardwareContainer, "Bootloader",
+                orUnavailable(Build.BOOTLOADER));
+        uiRow(hardwareContainer, "基頻版本",
+                orUnavailable(Build.getRadioVersion()));
+        long uptimeMs = SystemClock.elapsedRealtime();
+        long days = uptimeMs / 86400000L;
+        long hours = (uptimeMs / 3600000L) % 24;
+        long minutes = (uptimeMs / 60000L) % 60;
+        uiRow(hardwareContainer, "開機時長",
+                (days > 0 ? days + " 日 " : "") + hours + " 小時 "
+                        + minutes + " 分鐘");
+        if (Build.VERSION.SDK_INT >= 29) {
+            PowerManager pm = getSystemService(PowerManager.class);
+            uiRow(hardwareContainer, "熱狀態",
+                    pm == null ? "未提供"
+                            : thermalText(pm.getCurrentThermalStatus()));
+        } else {
+            uiRow(hardwareContainer, "熱狀態",
+                    "未提供（Android 10 以下唔公開）");
+        }
+        final String androidId = Settings.Secure.getString(
+                getContentResolver(), Settings.Secure.ANDROID_ID);
+        uiRow(hardwareContainer, "Android ID",
+                orUnavailable(androidId)
+                        + "\n（每個 App 簽名＋用戶唔同，唔係 IMEI）");
+        Button copyId = uiButton(hardwareContainer, "複製 Android ID");
+        copyId.setEnabled(androidId != null && !androidId.isEmpty());
+        copyId.setOnClickListener(v -> {
+            ClipboardManager clipboard =
+                    getSystemService(ClipboardManager.class);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(
+                        ClipData.newPlainText("Android ID", androidId));
+                Toast.makeText(this, "已複製 Android ID",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private String thermalText(int status) {
+        switch (status) {
+            case PowerManager.THERMAL_STATUS_NONE:
+                return "正常（冇過熱）";
+            case PowerManager.THERMAL_STATUS_LIGHT:
+                return "輕微發熱";
+            case PowerManager.THERMAL_STATUS_MODERATE:
+                return "中度發熱";
+            case PowerManager.THERMAL_STATUS_SEVERE:
+                return "嚴重發熱";
+            case PowerManager.THERMAL_STATUS_CRITICAL:
+                return "過熱（系統會降速）";
+            case PowerManager.THERMAL_STATUS_EMERGENCY:
+                return "過熱緊急（功能受限）";
+            case PowerManager.THERMAL_STATUS_SHUTDOWN:
+                return "過熱即將關機";
+            default:
+                return "未提供";
+        }
+    }
+
+    private long readCpuFreqKhz(int cpu, String file) {
+        File path = new File("/sys/devices/system/cpu/cpu" + cpu
+                + "/cpufreq/" + file);
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new FileInputStream(path),
+                        StandardCharsets.UTF_8))) {
+            String line = reader.readLine();
+            return line == null ? -1 : Long.parseLong(line.trim());
+        } catch (Exception e) {
+            // Many phones lock cpufreq down; that is expected.
+            return -1;
+        }
+    }
+
+    private String freqText(long khz) {
+        if (khz >= 1000000) {
+            return String.format(Locale.US, "%.2f GHz", khz / 1000000f);
+        }
+        return Math.round(khz / 1000f) + " MHz";
+    }
+
+    /** One-shot offscreen EGL probe for the GPU renderer string. */
+    private void probeGpu() {
+        new Thread(() -> {
+            String result = gpuTextViaEgl();
+            hardwareGpuText = result;
+            runOnUiThread(() -> {
+                if (currentScreen == SCREEN_HARDWARE
+                        && hardwareGpuRow != null) {
+                    hardwareGpuRow.setText("GPU：" + result);
+                }
+            });
+        }, "kk-gpu-probe").start();
+    }
+
+    private String gpuTextViaEgl() {
+        EGLDisplay display = EGL14.EGL_NO_DISPLAY;
+        EGLContext context = EGL14.EGL_NO_CONTEXT;
+        EGLSurface surface = EGL14.EGL_NO_SURFACE;
+        try {
+            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+            if (display == EGL14.EGL_NO_DISPLAY) {
+                return "未提供";
+            }
+            int[] version = new int[2];
+            if (!EGL14.eglInitialize(display, version, 0, version, 1)) {
+                return "未提供";
+            }
+            int[] configAttribs = {
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_NONE};
+            EGLConfig[] configs = new EGLConfig[1];
+            int[] numConfigs = new int[1];
+            if (!EGL14.eglChooseConfig(display, configAttribs, 0,
+                    configs, 0, 1, numConfigs, 0)
+                    || numConfigs[0] == 0) {
+                return "未提供";
+            }
+            int[] contextAttribs = {
+                    EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE};
+            context = EGL14.eglCreateContext(display, configs[0],
+                    EGL14.EGL_NO_CONTEXT, contextAttribs, 0);
+            if (context == EGL14.EGL_NO_CONTEXT) {
+                return "未提供";
+            }
+            int[] surfaceAttribs = {
+                    EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1,
+                    EGL14.EGL_NONE};
+            surface = EGL14.eglCreatePbufferSurface(display, configs[0],
+                    surfaceAttribs, 0);
+            if (surface == EGL14.EGL_NO_SURFACE) {
+                return "未提供";
+            }
+            if (!EGL14.eglMakeCurrent(display, surface, surface,
+                    context)) {
+                return "未提供";
+            }
+            String renderer = GLES20.glGetString(GLES20.GL_RENDERER);
+            String vendor = GLES20.glGetString(GLES20.GL_VENDOR);
+            String glVersion = GLES20.glGetString(GLES20.GL_VERSION);
+            if (renderer == null) {
+                return "未提供";
+            }
+            return renderer
+                    + (vendor == null ? "" : "\n廠商：" + vendor)
+                    + (glVersion == null ? "" : "\n" + glVersion);
+        } catch (Exception e) {
+            return "未提供";
+        } finally {
+            try {
+                if (display != EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE,
+                            EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                    if (surface != EGL14.EGL_NO_SURFACE) {
+                        EGL14.eglDestroySurface(display, surface);
+                    }
+                    if (context != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglDestroyContext(display, context);
+                    }
+                    EGL14.eglTerminate(display);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void renderDisplayRows() {
+        try {
+            Display display = getWindowManager().getDefaultDisplay();
+            DisplayMetrics metrics = new DisplayMetrics();
+            display.getRealMetrics(metrics);
+            uiRow(hardwareContainer, "解像度",
+                    metrics.widthPixels + " × " + metrics.heightPixels
+                            + "，density " + metrics.densityDpi + " dpi");
+            if (Build.VERSION.SDK_INT >= 23) {
+                Display.Mode current = display.getMode();
+                uiRow(hardwareContainer, "目前更新率",
+                        current == null ? "未提供"
+                                : String.format(Locale.US, "%.0f Hz",
+                                        current.getRefreshRate()));
+                Display.Mode[] modes = display.getSupportedModes();
+                if (modes != null && modes.length > 0) {
+                    StringBuilder sb = new StringBuilder();
+                    for (Display.Mode mode : modes) {
+                        if (sb.length() > 0) {
+                            sb.append("、");
+                        }
+                        sb.append(mode.getPhysicalWidth()).append("×")
+                                .append(mode.getPhysicalHeight())
+                                .append(" @ ")
+                                .append(String.format(Locale.US,
+                                        "%.0f Hz",
+                                        mode.getRefreshRate()));
+                    }
+                    uiRow(hardwareContainer, "支援模式", sb.toString());
+                } else {
+                    uiRow(hardwareContainer, "支援模式", "未提供");
+                }
+            } else {
+                uiRow(hardwareContainer, "更新率",
+                        String.format(Locale.US, "%.0f Hz",
+                                display.getRefreshRate()));
+            }
+            if (Build.VERSION.SDK_INT >= 26) {
+                Display.HdrCapabilities hdr =
+                        display.getHdrCapabilities();
+                int[] types = hdr == null
+                        ? null : hdr.getSupportedHdrTypes();
+                if (types == null || types.length == 0) {
+                    uiRow(hardwareContainer, "HDR", "唔支援／未提供");
+                } else {
+                    StringBuilder sb = new StringBuilder();
+                    for (int type : types) {
+                        if (sb.length() > 0) {
+                            sb.append("、");
+                        }
+                        sb.append(hdrTypeText(type));
+                    }
+                    uiRow(hardwareContainer, "HDR", sb.toString());
+                }
+            }
+        } catch (Exception e) {
+            uiRow(hardwareContainer, "螢幕", "未提供");
+        }
+    }
+
+    private String hdrTypeText(int type) {
+        switch (type) {
+            case Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION:
+                return "Dolby Vision";
+            case Display.HdrCapabilities.HDR_TYPE_HDR10:
+                return "HDR10";
+            case Display.HdrCapabilities.HDR_TYPE_HLG:
+                return "HLG";
+            case Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS:
+                return "HDR10+";
+            default:
+                return "類型 " + type;
+        }
+    }
+
+    private void renderCameraRows() {
+        CameraManager manager = getSystemService(CameraManager.class);
+        if (manager == null) {
+            uiRow(hardwareContainer, "相機", "未提供");
+            return;
+        }
+        try {
+            String[] ids = manager.getCameraIdList();
+            if (ids == null || ids.length == 0) {
+                uiRow(hardwareContainer, "相機", "未提供");
+                return;
+            }
+            for (String id : ids) {
+                CameraCharacteristics chars =
+                        manager.getCameraCharacteristics(id);
+                Integer facing = chars.get(
+                        CameraCharacteristics.LENS_FACING);
+                String facingText = facing == null ? "未提供"
+                        : facing == CameraCharacteristics
+                                        .LENS_FACING_FRONT ? "前置"
+                        : facing == CameraCharacteristics
+                                        .LENS_FACING_BACK ? "後置"
+                        : facing == CameraCharacteristics
+                                        .LENS_FACING_EXTERNAL ? "外接"
+                        : "未提供";
+                Size pixelArray = chars.get(CameraCharacteristics
+                        .SENSOR_INFO_PIXEL_ARRAY_SIZE);
+                String megapixels = pixelArray == null ? "未提供"
+                        : String.format(Locale.US, "%.1f MP（%d × %d）",
+                                pixelArray.getWidth()
+                                        * (double) pixelArray.getHeight()
+                                        / 1000000.0,
+                                pixelArray.getWidth(),
+                                pixelArray.getHeight());
+                float[] focals = chars.get(CameraCharacteristics
+                        .LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                String focalText = "未提供";
+                if (focals != null && focals.length > 0) {
+                    StringBuilder sb = new StringBuilder();
+                    for (float focal : focals) {
+                        if (sb.length() > 0) {
+                            sb.append("、");
+                        }
+                        sb.append(String.format(Locale.US,
+                                "%.2f mm", focal));
+                    }
+                    focalText = sb.toString();
+                }
+                Boolean flash = chars.get(
+                        CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                int[] ois = chars.get(CameraCharacteristics
+                        .LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+                boolean hasOis = false;
+                if (ois != null) {
+                    for (int mode : ois) {
+                        if (mode == CameraCharacteristics
+                                .LENS_OPTICAL_STABILIZATION_MODE_ON) {
+                            hasOis = true;
+                        }
+                    }
+                }
+                String physical = "";
+                if (Build.VERSION.SDK_INT >= 28) {
+                    try {
+                        int count = chars.getPhysicalCameraIds().size();
+                        if (count > 0) {
+                            physical = "\n實體鏡頭：" + count + " 個"
+                                    + "（邏輯相機合併）";
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                uiRow(hardwareContainer,
+                        "相機 " + id + "（" + facingText + "）",
+                        megapixels
+                                + "\n焦距：" + focalText
+                                + "\n閃光燈："
+                                + (flash != null && flash
+                                        ? "有" : "冇／未提供")
+                                + "　光學防震 OIS："
+                                + (hasOis ? "有" : "冇／未提供")
+                                + physical);
+            }
+        } catch (Exception e) {
+            uiRow(hardwareContainer, "相機", "未提供");
+        }
+    }
+
+    private void renderTelephonyRows() {
+        TelephonyManager tm = getSystemService(TelephonyManager.class);
+        if (tm == null) {
+            uiRow(hardwareContainer, "流動網絡", "未提供");
+            return;
+        }
+        try {
+            uiRow(hardwareContainer, "網絡營運商",
+                    orUnavailable(tm.getNetworkOperatorName()));
+        } catch (Exception e) {
+            uiRow(hardwareContainer, "網絡營運商", "未提供");
+        }
+        try {
+            uiRow(hardwareContainer, "SIM 營運商",
+                    orUnavailable(tm.getSimOperatorName()));
+        } catch (Exception e) {
+            uiRow(hardwareContainer, "SIM 營運商", "未提供");
+        }
+        try {
+            uiRow(hardwareContainer, "SIM 狀態",
+                    simStateText(tm.getSimState()));
+        } catch (Exception e) {
+            uiRow(hardwareContainer, "SIM 狀態", "未提供");
+        }
+        try {
+            String networkType = networkTypeText(
+                    tm.getDataNetworkType());
+            uiRow(hardwareContainer, "網絡制式", networkType);
+        } catch (SecurityException e) {
+            uiRow(hardwareContainer, "網絡制式",
+                    "未提供（系統要電話權限，呢個 App 冇攞）");
+        } catch (Exception e) {
+            uiRow(hardwareContainer, "網絡制式", "未提供");
+        }
+        try {
+            uiRow(hardwareContainer, "漫遊",
+                    tm.isNetworkRoaming() ? "漫遊中" : "否／未提供");
+        } catch (Exception e) {
+            uiRow(hardwareContainer, "漫遊", "未提供");
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                SignalStrength signal = tm.getSignalStrength();
+                uiRow(hardwareContainer, "訊號強度",
+                        signal == null ? "未提供"
+                                : cellSignalLevelText(signal.getLevel())
+                                        + "（" + signal.getLevel()
+                                        + " / 4）");
+            } catch (SecurityException e) {
+                uiRow(hardwareContainer, "訊號強度",
+                        "未提供（系統要電話權限，呢個 App 冇攞）");
+            } catch (Exception e) {
+                uiRow(hardwareContainer, "訊號強度", "未提供");
+            }
+        } else {
+            uiRow(hardwareContainer, "訊號強度",
+                    "未提供（Android 9 以下唔公開）");
+        }
+    }
+
+    private String simStateText(int state) {
+        switch (state) {
+            case TelephonyManager.SIM_STATE_READY:
+                return "就緒";
+            case TelephonyManager.SIM_STATE_ABSENT:
+                return "冇 SIM 卡";
+            case TelephonyManager.SIM_STATE_PIN_REQUIRED:
+                return "要輸入 PIN";
+            case TelephonyManager.SIM_STATE_PUK_REQUIRED:
+                return "要輸入 PUK";
+            case TelephonyManager.SIM_STATE_NETWORK_LOCKED:
+                return "網絡鎖定";
+            case TelephonyManager.SIM_STATE_NOT_READY:
+                return "未就緒";
+            case TelephonyManager.SIM_STATE_PERM_DISABLED:
+                return "已永久停用";
+            case TelephonyManager.SIM_STATE_CARD_IO_ERROR:
+                return "SIM 卡讀取錯誤";
+            case TelephonyManager.SIM_STATE_CARD_RESTRICTED:
+                return "SIM 卡受限制";
+            default:
+                return "未提供";
+        }
+    }
+
+    private String networkTypeText(int type) {
+        switch (type) {
+            case TelephonyManager.NETWORK_TYPE_LTE:
+                return "4G LTE";
+            case TelephonyManager.NETWORK_TYPE_NR:
+                return "5G NR";
+            case TelephonyManager.NETWORK_TYPE_UMTS:
+            case TelephonyManager.NETWORK_TYPE_HSDPA:
+            case TelephonyManager.NETWORK_TYPE_HSUPA:
+            case TelephonyManager.NETWORK_TYPE_HSPA:
+            case TelephonyManager.NETWORK_TYPE_HSPAP:
+                return "3G";
+            case TelephonyManager.NETWORK_TYPE_GPRS:
+            case TelephonyManager.NETWORK_TYPE_EDGE:
+            case TelephonyManager.NETWORK_TYPE_CDMA:
+                return "2G";
+            case TelephonyManager.NETWORK_TYPE_UNKNOWN:
+                return "未提供";
+            default:
+                return "類型 " + type;
+        }
+    }
+
+    private String cellSignalLevelText(int level) {
+        switch (level) {
+            case 0: // CellSignalStrength level
+                return "冇訊號／未知";
+            case 1: // CellSignalStrength level
+                return "弱";
+            case 2: // CellSignalStrength level
+                return "中";
+            case 3: // CellSignalStrength level
+                return "強";
+            case 4: // CellSignalStrength level
+                return "極強";
+            default:
+                return "未提供";
+        }
+    }
+
 
     private int dp(int value) {
         return (int) TypedValue.applyDimension(
