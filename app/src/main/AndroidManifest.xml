@@ -66,6 +66,12 @@
     <uses-feature
         android:name="android.hardware.nfc"
         android:required="false" />
+    <!-- 應用程式 tool uninstall button (ACTION_DELETE): Android 9+
+         requires this permission or the system refuses the
+         uninstall prompt. Install-time, no runtime prompt; the
+         system still asks the user to confirm each uninstall. -->
+    <uses-permission
+        android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
     <!-- Package visibility (Android 11+): makes launcher apps
          visible to the 應用程式 tool without the broad

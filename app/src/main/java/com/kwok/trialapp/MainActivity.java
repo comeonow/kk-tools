@@ -558,6 +558,12 @@ public class MainActivity extends Activity {
     private final List<MediaEntry> mediaEntries = new ArrayList<>();
     private int saLoadGeneration;
     private boolean saLoading;
+    // Last successful storage scan, for the onResume staleness
+    // check: returning from viewing a file must not rescan
+    // everything (and wipe duplicate-scan results) every time.
+    private boolean saHasLoaded;
+    private long saLastLoadMs;
+    private boolean saLastPermitted;
     private volatile boolean dupScanCancelled;
     private boolean dupScanning;
 
@@ -1430,7 +1436,16 @@ public class MainActivity extends Activity {
             loadApps();
         } else if (currentScreen == SCREEN_STORAGE_ANALYSIS
                 && storageAnalysisBuilt && !mediaEntries.isEmpty()
-                && !saLoading) {
+                && !saLoading
+                && (!saHasLoaded
+                        || hasFullMediaPermission() != saLastPermitted
+                        || System.currentTimeMillis() - saLastLoadMs
+                                > 5 * 60 * 1000L)) {
+            // Only rescan on return when the media permission
+            // state changed or the data is over 5 minutes old;
+            // a quick trip to view a file keeps the existing
+            // results (incl. duplicate scan) untouched. The
+            // 重新掃描 button still forces a rescan any time.
             loadStorageAnalysis();
         } else if (currentScreen == SCREEN_HARDWARE) {
             // Frequency / thermal / uptime / signal go stale while
@@ -6616,6 +6631,7 @@ public class MainActivity extends Activity {
                         Intent intent = new Intent(
                                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                 Uri.parse("package:" + packageName));
+                        dialog.dismiss();
                         startActivity(intent);
                     } catch (Exception e) {
                         Toast.makeText(this, "開唔到應用程式設定",
@@ -6626,6 +6642,7 @@ public class MainActivity extends Activity {
                     try {
                         Intent intent = new Intent(Intent.ACTION_DELETE,
                                 Uri.parse("package:" + packageName));
+                        dialog.dismiss();
                         startActivity(intent);
                     } catch (Exception e) {
                         Toast.makeText(this, "開唔到解除安裝畫面",
@@ -6642,8 +6659,10 @@ public class MainActivity extends Activity {
         ApplicationInfo ai = info.applicationInfo;
         StringBuilder sb = new StringBuilder();
         sb.append("Package：").append(info.packageName).append('\n');
+        long versionCode = Build.VERSION.SDK_INT >= 28
+                ? info.getLongVersionCode() : info.versionCode;
         sb.append("版本：").append(orUnavailable(info.versionName))
-                .append("（code ").append(info.versionCode)
+                .append("（code ").append(versionCode)
                 .append("）\n");
         if (ai != null) {
             sb.append("類型：").append((ai.flags
@@ -7007,12 +7026,12 @@ public class MainActivity extends Activity {
                 }
                 mediaEntries.clear();
                 mediaEntries.addAll(result);
-                if (saDupRows != null) {
-                    saDupRows.removeAllViews();
-                }
-                if (saDupStatus != null) {
-                    saDupStatus.setText("");
-                }
+                saHasLoaded = true;
+                saLastLoadMs = System.currentTimeMillis();
+                saLastPermitted = hasFullMediaPermission();
+                // Deliberately keep saDupRows / saDupStatus: a
+                // rescan must not wipe duplicate-scan results
+                // the user already waited for.
                 renderStorageAnalysis();
             });
         }, "kk-storage-scan").start();
@@ -7489,7 +7508,12 @@ public class MainActivity extends Activity {
     private void probeGpu() {
         new Thread(() -> {
             String result = gpuTextViaEgl();
-            hardwareGpuText = result;
+            // Do not cache a failed probe: leaving the cache
+            // empty lets 重新讀取 (renderHardware) retry instead
+            // of showing 「未提供」forever.
+            if (!"未提供".equals(result)) {
+                hardwareGpuText = result;
+            }
             runOnUiThread(() -> {
                 if (currentScreen == SCREEN_HARDWARE
                         && hardwareGpuRow != null) {
