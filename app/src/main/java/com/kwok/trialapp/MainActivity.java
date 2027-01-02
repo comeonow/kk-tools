@@ -563,7 +563,9 @@ public class MainActivity extends Activity {
     // everything (and wipe duplicate-scan results) every time.
     private boolean saHasLoaded;
     private long saLastLoadMs;
-    private boolean saLastPermitted;
+    // 0 = no media permission, 1 = Android 14+ selected
+    // photos/videos only, 2 = full media permission.
+    private int saLastPermissionState;
     private volatile boolean dupScanCancelled;
     private boolean dupScanning;
 
@@ -1438,7 +1440,7 @@ public class MainActivity extends Activity {
                 && storageAnalysisBuilt && !mediaEntries.isEmpty()
                 && !saLoading
                 && (!saHasLoaded
-                        || hasFullMediaPermission() != saLastPermitted
+                        || mediaPermissionState() != saLastPermissionState
                         || System.currentTimeMillis() - saLastLoadMs
                                 > 5 * 60 * 1000L)) {
             // Only rescan on return when the media permission
@@ -6913,9 +6915,10 @@ public class MainActivity extends Activity {
         storageAnalysisContainer.addView(saRows);
         uiText(storageAnalysisContainer, "重複檔案偵測", 17, false, true);
         uiText(storageAnalysisContainer,
-                "先按大小分組，只對同大小嘅檔案計 SHA-256 核對內容，"
-                        + "唔會刪除任何檔案。檔案多／大嗰陣可能要幾分鐘，"
-                        + "可以隨時取消；離開呢頁會自動停止。",
+                "先按大小分組，只對同大小嘅檔案核對內容：大檔案先"
+                        + "抽樣（頭／中／尾）快速篩走唔同嘅，抽樣相同先計"
+                        + "全檔 SHA-256 確認，所以報告嘅重複一定係全檔相同。"
+                        + "唔會刪除任何檔案；可以隨時取消，離開呢頁會自動停止。",
                 14, true, false);
         saDupButton = uiButton(storageAnalysisContainer, "開始偵測重複檔案");
         saDupButton.setOnClickListener(v -> startDuplicateScan());
@@ -6945,8 +6948,41 @@ public class MainActivity extends Activity {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    // Android 14+ lets the user grant access to selected
+    // photos/videos only (READ_MEDIA_VISUAL_USER_SELECTED)
+    // instead of the full library. That is a real grant with a
+    // narrower scope, not a denial: MediaStore then returns
+    // just the selected items, and asking again reopens the
+    // picker so the user can widen the selection.
+    private boolean hasLimitedMediaPermission() {
+        return Build.VERSION.SDK_INT >= 34
+                && !hasFullMediaPermission()
+                && checkSelfPermission(
+                        Manifest.permission
+                                .READ_MEDIA_VISUAL_USER_SELECTED)
+                        == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private int mediaPermissionState() {
+        if (hasFullMediaPermission()) {
+            return 2;
+        }
+        return hasLimitedMediaPermission() ? 1 : 0;
+    }
+
     private void requestMediaPermissions() {
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            // Include the selected-photos permission in the
+            // request, as Android 14 requires, so the system
+            // offers "select photos" alongside full access.
+            requestPermissions(new String[]{
+                    Manifest.permission.READ_MEDIA_IMAGES,
+                    Manifest.permission.READ_MEDIA_VIDEO,
+                    Manifest.permission.READ_MEDIA_AUDIO,
+                    Manifest.permission
+                            .READ_MEDIA_VISUAL_USER_SELECTED},
+                    REQ_MEDIA);
+        } else if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(new String[]{
                     Manifest.permission.READ_MEDIA_IMAGES,
                     Manifest.permission.READ_MEDIA_VIDEO,
@@ -7028,7 +7064,7 @@ public class MainActivity extends Activity {
                 mediaEntries.addAll(result);
                 saHasLoaded = true;
                 saLastLoadMs = System.currentTimeMillis();
-                saLastPermitted = hasFullMediaPermission();
+                saLastPermissionState = mediaPermissionState();
                 // Deliberately keep saDupRows / saDupStatus: a
                 // rescan must not wipe duplicate-scan results
                 // the user already waited for.
@@ -7074,9 +7110,14 @@ public class MainActivity extends Activity {
         if (saRows == null) {
             return;
         }
-        boolean permitted = hasFullMediaPermission();
+        int permissionState = mediaPermissionState();
+        boolean permitted = permissionState == 2;
+        boolean limited = permissionState == 1;
         saPermissionButton.setVisibility(permitted
                 ? View.GONE : View.VISIBLE);
+        saPermissionButton.setText(limited
+                ? "擴大相片／影片存取範圍（而家只揀咗部分）"
+                : "俾媒體讀取權限（睇其他 App 嘅相／片／歌）");
         long totalBytes = 0;
         Map<String, long[]> categories = new TreeMap<>();
         for (MediaEntry entry : mediaEntries) {
@@ -7096,9 +7137,14 @@ public class MainActivity extends Activity {
                         ? "範圍：相／片／歌齊全；文件／其他只計 "
                                 + "MediaStore 容許睇到嘅（其他 App 嘅文件"
                                 + "系統唔俾直接列出），唔等於全機用量。"
-                        : "未俾齊媒體權限，而家只睇到呢個 App 自己"
-                                + "同已授權類別嘅檔案，數字唔代表全機。"
-                                + "俾齊權限先睇到其他 App 嘅相／片／歌。")
+                        : limited
+                                ? "而家係部分存取：相／片只睇到你"
+                                        + "揀咗嗰啲，數字唔代表全機。"
+                                        + "撳上面個掣可以揀多啲，或者"
+                                        + "俾齊權限睇晒成個媒體庫。"
+                                : "未俾齊媒體權限，而家只睇到呢個 App 自己"
+                                        + "同已授權類別嘅檔案，數字唔代表全機。"
+                                        + "俾齊權限先睇到其他 App 嘅相／片／歌。")
                 + "\n只讀分析，唔會刪除任何檔案。撳檔案可以開啟。");
         }
         saRows.removeAllViews();
@@ -7202,21 +7248,32 @@ public class MainActivity extends Activity {
                 + " 個同大小檔案…");
         final List<MediaEntry> snapshot = candidates;
         new Thread(() -> {
+            // Two-stage hashing. Same-size large files used to
+            // be read end to end even when they were obviously
+            // different videos, which made the scan crawl. Now
+            // large files first get a sample hash (head/middle/
+            // tail); only sample matches are read in full, and
+            // a group is only reported when the full SHA-256
+            // matches, so results stay exact.
             Map<String, List<MediaEntry>> byHash = new HashMap<>();
-            int done = 0;
             int failed = 0;
+            int done = 0;
             long lastProgressMs = 0;
             for (MediaEntry entry : snapshot) {
                 if (dupScanCancelled) {
                     break;
                 }
-                String hash = hashMediaEntry(entry);
+                boolean sampled = entry.size > DUP_SAMPLE_MIN_BYTES;
+                String hash = sampled
+                        ? sampleHashMediaEntry(entry)
+                        : hashMediaEntry(entry);
                 if (hash == null) {
                     if (!dupScanCancelled) {
                         failed++;
                     }
                 } else {
-                    String key = entry.size + ":" + hash;
+                    String key = entry.size + ":"
+                            + (sampled ? "s:" : "f:") + hash;
                     List<MediaEntry> group = byHash.get(key);
                     if (group == null) {
                         group = new ArrayList<>();
@@ -7232,13 +7289,78 @@ public class MainActivity extends Activity {
                     final int progress = done;
                     runOnUiThread(() -> {
                         if (dupScanning) {
-                            saDupStatus.setText("核對緊 " + progress
-                                    + " / " + snapshot.size()
+                            saDupStatus.setText("初步核對緊 "
+                                    + progress + " / "
+                                    + snapshot.size()
                                     + " 個同大小檔案…");
                         }
                     });
                 }
             }
+            if (!dupScanCancelled) {
+                // Confirm sample matches with a full hash;
+                // sample-only groups are never reported.
+                List<List<MediaEntry>> sampleGroups =
+                        new ArrayList<>();
+                for (Map.Entry<String, List<MediaEntry>> e
+                        : byHash.entrySet()) {
+                    if (e.getKey().contains(":s:")
+                            && e.getValue().size() >= 2) {
+                        sampleGroups.add(e.getValue());
+                    }
+                }
+                int confirmTotal = 0;
+                for (List<MediaEntry> g : sampleGroups) {
+                    confirmTotal += g.size();
+                }
+                int confirmed = 0;
+                for (List<MediaEntry> group : sampleGroups) {
+                    for (MediaEntry entry : group) {
+                        if (dupScanCancelled) {
+                            break;
+                        }
+                        String hash = hashMediaEntry(entry);
+                        if (hash == null) {
+                            if (!dupScanCancelled) {
+                                failed++;
+                            }
+                        } else {
+                            String key = entry.size + ":f:" + hash;
+                            List<MediaEntry> full = byHash.get(key);
+                            if (full == null) {
+                                full = new ArrayList<>();
+                                byHash.put(key, full);
+                            }
+                            full.add(entry);
+                        }
+                        confirmed++;
+                        long now = System.currentTimeMillis();
+                        if (now - lastProgressMs > 250
+                                || confirmed == confirmTotal) {
+                            lastProgressMs = now;
+                            final int progress = confirmed;
+                            final int total = confirmTotal;
+                            runOnUiThread(() -> {
+                                if (dupScanning) {
+                                    saDupStatus.setText(
+                                            "深入核對緊 " + progress
+                                                    + " / " + total
+                                                    + " 個疑似重複"
+                                                    + "大檔案（全檔"
+                                                    + " SHA-256）…");
+                                }
+                            });
+                        }
+                    }
+                    if (dupScanCancelled) {
+                        break;
+                    }
+                }
+            }
+            // Drop every sample-stage group: only full-hash
+            // groups (small files, and confirmed large ones)
+            // may be reported below.
+            byHash.keySet().removeIf(k -> k.contains(":s:"));
             final boolean cancelled = dupScanCancelled;
             List<List<MediaEntry>> groups = new ArrayList<>();
             long wasted = 0;
@@ -7312,6 +7434,80 @@ public class MainActivity extends Activity {
                 }
             });
         }, "kk-dup-scan").start();
+    }
+
+    // Files larger than this get a sample hash first in the
+    // duplicate scan; smaller ones are hashed in full at once.
+    private static final long DUP_SAMPLE_MIN_BYTES =
+            8L * 1024 * 1024;
+
+    /**
+     * SHA-256 of three 64 KB samples (head, middle, tail) of a
+     * MediaStore item, or null if unreadable/cancelled. Only a
+     * screening step: matches still need a full hash.
+     */
+    private String sampleHashMediaEntry(MediaEntry entry) {
+        Uri uri = ContentUris.withAppendedId(
+                MediaStore.Files.getContentUri("external"), entry.id);
+        long chunk = 65536L;
+        long[] offsets = {0L,
+                Math.max(0L, entry.size / 2 - chunk / 2),
+                Math.max(0L, entry.size - chunk)};
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) {
+                return null;
+            }
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[(int) chunk];
+            long position = 0;
+            for (long offset : offsets) {
+                if (dupScanCancelled) {
+                    return null;
+                }
+                // Skip forward to the sample; offsets ascend.
+                long toSkip = offset - position;
+                while (toSkip > 0) {
+                    long skipped = in.skip(toSkip);
+                    if (skipped <= 0) {
+                        int read = in.read(buffer, 0,
+                                (int) Math.min(buffer.length, toSkip));
+                        if (read <= 0) {
+                            return null;
+                        }
+                        skipped = read;
+                    }
+                    toSkip -= skipped;
+                    position += skipped;
+                    if (dupScanCancelled) {
+                        return null;
+                    }
+                }
+                int filled = 0;
+                while (filled < buffer.length) {
+                    int read = in.read(buffer, filled,
+                            buffer.length - filled);
+                    if (read <= 0) {
+                        break;
+                    }
+                    filled += read;
+                    if (dupScanCancelled) {
+                        return null;
+                    }
+                }
+                if (filled == 0) {
+                    return null;
+                }
+                digest.update(buffer, 0, filled);
+                position += filled;
+            }
+            StringBuilder hex = new StringBuilder();
+            for (byte b : digest.digest()) {
+                hex.append(String.format(Locale.US, "%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** SHA-256 of a MediaStore item, or null if unreadable/cancelled. */

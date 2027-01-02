@@ -10,8 +10,8 @@ android {
         applicationId "com.kwok.trialapp"
         minSdk 26
         targetSdk 34
-        versionCode 36
-        versionName "1.32.1"
+        versionCode 37
+        versionName "1.32.2"
     }
 
     signingConfigs {
